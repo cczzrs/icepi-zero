@@ -73,8 +73,8 @@ def build():
     cc = ["cc", "-g", "-O1", "-Wall", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
           "-I", OUT, "-I", FW]
     objs = []
-    for src, extra in [("main.c", ["-Dmain=firmware_main"]), ("gfx.c", ["-Dgfx_text=gfx_text_real", "-Dgfx_flush=gfx_flush_real"]),
-                       ("ui.c", []), ("fs.c", []), ("usb.c", []), ("app_settings.c", []), ("app_files.c", []),
+    for src, extra in [("main.c", ["-Dmain=firmware_main"]), ("gfx.c", ["-Dgfx_text=gfx_text_real", "-Dgfx_flush=gfx_flush_real", "-Dgfx_small=gfx_small_real"]),
+                       ("ui.c", []), ("fs.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []),
                        ("app_hardware.c", []), ("app_programs.c", []), ("font.S", []),
                        (os.path.join(OUT, "ff.c"), []), (os.path.join(OUT, "ffunicode.c"), []),
                        (os.path.join(HERE, "hal_host.c"), [])]:
@@ -103,6 +103,8 @@ def make_image(files, image):
 def setUpModule():
     build()
     make_image(FILES, os.path.join(OUT, "base.img"))
+    make_image({"a.txt": b"hello\n", "bit/a.bit": GOOD, "bit/b.bit": FILES["bit/b_45f.bit"], "bit/c.bit": GOOD[:200000],
+                "bit/d.bit": FILES["bit/d_text.bit"], "bit/e.bit": FILES["bit/e_big.bit"]}, os.path.join(OUT, "lang.img"))
 
 
 class TestFirmware(unittest.TestCase):
@@ -132,8 +134,8 @@ class TestFirmware(unittest.TestCase):
             self.assertIn(t, s["menu"])
 
     def test_settings(self):
-        s = self.run_fw("o s:set0 o n o n o n o s:set1 b s:back")
-        self.assertIn("|亮度|80%|屏幕旋转 180°|关|反色|关|旋钮反向|关", s["set0"])
+        s = self.run_fw("o s:set0 n o n o n o n o s:set1 b s:back")
+        self.assertIn("|语言 / Language|简体中文|亮度|80%|屏幕旋转 180°|关|反色|关|旋钮反向|关", s["set0"])
         self.assertIn("|亮度|90%|屏幕旋转 180°|开|反色|开|旋钮反向|开", s["set1"])
         self.assertIn("MODE 1 1\nBACKLIGHT 90", self.out)
         # 再次开机：设置还在，旋钮反向生效（n 变成上一项）
@@ -142,11 +144,98 @@ class TestFirmware(unittest.TestCase):
         self.assertIn("自定义程序", s["p"].split("|")[1])
 
     def test_settings_default(self):
-        self.run_fw("o o o b")
-        self.run_fw("o n n n n o s:x b")
+        self.run_fw("o n o o b")
+        self.run_fw("o n n n n n o s:x b")
         self.assertIn("BACKLIGHT 100", self.out)
         self.run_fw("s:x")
         self.assertTrue(self.out.startswith("MODE 0 0\nBACKLIGHT 80"))
+
+    def icon_widths(self, shot):
+        """首页四格各自图标的宽度，以及白底在第几格。"""
+        data = read(os.path.join(OUT, shot + ".ppm"))[-320*240*3:]
+        px   = lambda x, y: data[(y*320 + x)*3]
+        widths, selected = [], None
+        for i in range(4):
+            x0, y0 = i % 2*160, 24 + i//2*96
+            bg     = px(x0 + 40, y0 + 5)
+            if bg > 200:
+                selected = i
+            cols = [x for x in range(x0 + 40, x0 + 120) if any(abs(px(x, y) - bg) > 100 for y in range(y0 + 4, y0 + 72))]
+            widths.append(cols[-1] - cols[0] + 1)
+        return widths, selected
+
+    def test_about(self):
+        """默认 0-0.cc：只有选中的图标放大；CONG：全部始终最大，选中底色仍跟着走。断电后还在，恢复默认会复原。"""
+        about = "n n n n n n "
+        s = self.run_fw(
+            "s:a0 n s:a1 p o " + about + "s:set o s:cong b s:c0 n s:c1 n s:c2 n s:c3")
+        self.assertTrue(s["set"].endswith("|关于|0-0.cc"), s["set"])
+        self.assertTrue(s["cong"].endswith("|关于|CONG"), s["cong"])
+        for n in (0, 1):
+            w, sel = self.icon_widths(f"a{n}")
+            self.assertEqual(sel, n)
+            self.assertTrue(all((x > 45) == (i == n) for i, x in enumerate(w)), w)
+        for n in range(4):
+            w, sel = self.icon_widths(f"c{n}")
+            self.assertEqual(sel, n)
+            self.assertTrue(all(x > 45 for x in w), w)
+        s = self.run_fw("s:b0 o n n n n n o s:reset b s:b1")
+        self.assertTrue(all(x > 45 for x in self.icon_widths("b0")[0]))
+        self.assertTrue(s["reset"].endswith("|关于|0-0.cc"))
+        self.assertFalse(all(x > 45 for x in self.icon_widths("b1")[0]))
+
+    def test_language_kept(self):
+        """语言断电后还在；恢复默认不改语言；旧版 8 字节的设置能升级。"""
+        self.run_fw("o o n n n n o s:x b")
+        s = self.run_fw("s:menu o n n n n n o s:reset b s:menu2")
+        self.assertIn("|Settings|", s["menu"])
+        self.assertIn("|Language|English|", s["reset"])
+        self.assertIn("|Settings|", s["menu2"])
+        flash = bytearray(b"\xff"*(16 << 20))
+        flash[0xFF0000:0xFF0008] = b"IOS1" + bytes([50, 0, 0, 0])
+        write(self.flash, flash)
+        s = self.run_fw("s:menu")
+        self.assertIn("BACKLIGHT 50", self.out)
+        self.assertIn("系统设置", s["menu"])
+
+    def test_all_languages(self):
+        """每种语言走遍所有页面：固定文字都不能被截断，字库不能缺字。"""
+        import json
+        strings = json.loads(read(os.path.join(ROOT, "tools", "strings.json")))
+        codes = list(strings["亮度"])
+        os.makedirs(os.path.join(OUT, "lang"))
+        pages = ("s:menu o s:set b n o s:root n n o s:act n o s:info b o n n o s:del b b "
+                 "n o s:hw n n n n n n n n n n n n o s:hw2 b "
+                 "n o s:prog o s:run n o s:done b n o s:e1 b n o s:e2 b n o s:e3 b n o s:e4 b b "
+                 "p p o s:root2 x o s:nocard b")
+        for i, code in enumerate(codes, 1):
+            with self.subTest(code):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                shutil.copy(os.path.join(OUT, "lang.img"), self.img)
+                self.run_fw("o o s:list " + "n "*i + "o s:x b")
+                s = self.run_fw(pages)
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                self.assertFalse(re.search("[\u4e00-\u9fff]", s["menu"] + s["set"].split("Language")[1][20:])
+                                 and code not in ("zh-Hant", "ja"), "还有中文")
+                if code in ("en", "es", "pt", "fr", "ru", "de", "vi", "it", "ko"):
+                    for page, key in (("menu", "文件管理"), ("set", "亮度"), ("act", "查看文本"), ("hw", "处理器"),
+                                      ("e1", "芯片型号不符：本板是 LFE5U-25F。"), ("nocard", "取消")):
+                        self.assertIn(re.sub(r"[ |]", "", strings[key][code]), re.sub(r"[ |]", "", s[page]), page)
+                for n in s:
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"{code}_{n}.ppm"))
+
+    def test_strings_complete(self):
+        """源码里的界面文字都有译文，译文里没有多余的条目。"""
+        import json
+        keys, used = set(json.loads(read(os.path.join(ROOT, "tools", "strings.json")))), set()
+        for f in ("main", "ui", "fs", "app_settings", "app_files", "app_hardware", "app_programs"):
+            src = re.sub(r"/\*.*?\*/", "", read(os.path.join(FW, f + ".c")).decode(), flags=re.S)
+            for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', src):
+                if re.search(r"[^\x00-\x7f]", lit):
+                    used.add(lit.replace("\\n", "\n"))
+        used.add("USB 传文件")
+        self.assertEqual(used, keys)
 
     def test_browse(self):
         s = self.run_fw("n o s:root n o s:docs o s:sub b s:up b s:root2 b s:menu")
@@ -242,9 +331,8 @@ class TestFirmware(unittest.TestCase):
             from PIL import Image
         except ImportError:
             return
-        for f in os.listdir(OUT):
-            if f.endswith(".ppm"):
-                p = os.path.join(OUT, f)
+        for p in [os.path.join(d, f) for d in (OUT, os.path.join(OUT, "lang")) if os.path.isdir(d) for f in os.listdir(d)]:
+            if p.endswith(".ppm"):
                 Image.open(p).save(p[:-4] + ".png")
                 os.remove(p)
 

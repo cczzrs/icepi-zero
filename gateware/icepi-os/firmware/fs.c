@@ -4,6 +4,7 @@
 
 #include "diskio.h"
 #include "hal.h"
+#include "lang.h"
 #include "ui.h"
 
 /* ---------------------------------------------------------------- FatFs 底层接口 */
@@ -59,17 +60,17 @@ bool fs_mount(void)
 	for (;;) {
 		FRESULT r;
 
-		ui_frame("SD 卡", "");
-		gfx_text(20, 100, LCD_W - 40, "正在读取 SD 卡…", C_TEXT, 1);
+		ui_frame(T("SD 卡"), "");
+		gfx_text(20, 100, LCD_W - 40, T("正在读取 SD 卡…"), C_TEXT, 1);
 		gfx_flush();
 
 		r = mount();
 		if (r == FR_OK)
 			return true;
-		if (!ui_confirm("SD 卡", r == FR_NOT_READY ? "没有检测到 SD 卡。\n插好卡后选“确定”重试。"
+		if (!ui_confirm(T("SD 卡"), r == FR_NOT_READY ? T("没有检测到 SD 卡。\n插好卡后选“确定”重试。")
 		                       : r == FR_NO_FILESYSTEM
-		                           ? "卡上没有 FAT32 分区。\n64 GB 以上的卡出厂多为 exFAT，请在电脑上格式化为 FAT32。\n选“确定”重试。"
-		                           : "读卡出错。\n选“确定”重试。"))
+		                           ? T("卡上没有 FAT32 分区。\n64 GB 以上的卡出厂多为 exFAT，请在电脑上格式化为 FAT32。\n选“确定”重试。")
+		                           : T("读卡出错。\n选“确定”重试。")))
 			return false;
 	}
 }

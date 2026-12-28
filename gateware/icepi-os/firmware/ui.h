@@ -8,22 +8,29 @@
 
 #include "gfx.h"
 
-#define C_BG     RGB(16, 20, 28)
-#define C_BAR    RGB(32, 40, 56)
-#define C_TEXT   RGB(232, 236, 240)
-#define C_DIM    RGB(144, 156, 172)
-#define C_ACCENT RGB(40, 120, 232)
-#define C_WARN   RGB(232, 88, 64)
+/* 黑底，用细线分隔。线条只在靠近交叉处和屏幕边缘时变细、消失；选中的一行是同样画法的白底黑字 */
+#define GRAY(v)   RGB(v, v, v) /* 整个界面只用黑白灰 */
+#define C_BG      GRAY(0)
+#define C_LINE    GRAY(120)
+#define C_TEXT    GRAY(255)
+#define C_DIM     GRAY(144)
+#define C_ICON    GRAY(255)
+#define C_SELECT  GRAY(255)
+#define C_SELTEXT GRAY(0)
+
+#define BAR_H 24 /* 标题栏和底栏的高度 */
+#define GAP   4  /* 线条离交叉处和屏幕边缘的距离 */
 
 enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK };
 
 #define UI_LEFT  300 /* 列表左列文字缓冲区大小 */
-#define UI_RIGHT 40  /* 右列 */
+#define UI_RIGHT 96  /* 右列 */
 
 int ui_event(void); /* 不等待 */
 int ui_wait(void);  /* 等到有操作 */
 
-void ui_frame(const char *title, const char *hint); /* 清屏，画标题栏和底栏 */
+void ui_line(int y, bool split); /* 横贯屏幕的分隔线；split：中间与竖线相交，分成两段 */
+void ui_frame(const char *title, const char *hint); /* 清屏，画居中的标题、底栏和分隔线 */
 
 /* 填写第 i 行的左右两列文字，缓冲区已清零 */
 typedef void (*ui_item_fn)(int i, char *left, char *right);

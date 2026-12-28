@@ -20,7 +20,7 @@ FILES = {"readme.txt": "你好，SD 卡。".encode(), "删除我.txt": b"x" * 50
 
 SCRIPTS = {
     "menu":     "s:menu n s:menu1 p p s:menu3",
-    "settings": "o o n n o b s:after",
+    "settings": "o n o n n o b s:after",
     "files":    "n o s:root n o o s:text b n o n n o n o s:deleted",
     "hardware": "n n o s:hw",
     "run":      "p o o n o s:end",
@@ -89,7 +89,7 @@ class TestSim(unittest.TestCase):
     def test_settings(self):
         out = self.check("settings")
         self.assertIn("inv=1", out)
-        self.assertEqual(self.flash("settings", 0xFF0000, 8), b"IOS1" + bytes([90, 0, 1, 0]))
+        self.assertEqual(self.flash("settings", 0xFF0000, 12), b"IOS1" + bytes([90, 0, 1, 0, 0, 0, 0, 0]))
 
     def test_files(self):
         self.check("files")

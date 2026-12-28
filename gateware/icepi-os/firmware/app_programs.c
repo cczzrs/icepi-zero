@@ -5,10 +5,11 @@
 #include "apps.h"
 #include "fs.h"
 #include "hal.h"
+#include "lang.h"
 #include "ui.h"
 
 #define BIT_DIR   "/bit"
-#define TITLE     "自定义程序"
+#define TITLE     T("自定义程序")
 #define IDCODE    0x41111043 /* LFE5U-25F */
 #define BLOCK     4096
 #define ERASE     65536
@@ -35,29 +36,29 @@ static const char *check(uint32_t size, uint32_t *start)
 	uint32_t             head = size < BLOCK ? size : BLOCK, tail = size < 64 ? size : 64, i, k;
 
 	if (size > APP_SIZE - PAD)
-		return "文件超过 2 MB，放不进程序区。";
+		return T("文件超过 2 MB，放不进程序区。");
 	if (!read_at(0, head))
-		return "读取失败。请检查 SD 卡。";
+		return T("读取失败。请检查 SD 卡。");
 	for (i = 0; i + 64 <= head && memcmp(buf + i, preamble, 4); i++)
 		;
 	if (i + 64 > head)
-		return "不是 ECP5 比特流：找不到前导码。";
+		return T("不是 ECP5 比特流：找不到前导码。");
 	*start = i;
 
 	for (k = i + 4; k < i + 56 && memcmp(buf + k, verify_id, 4); k++)
 		;
 	if (k == i + 56)
-		return "比特流里没有芯片 ID，不能确认适用本板。";
+		return T("比特流里没有芯片 ID，不能确认适用本板。");
 	if (((uint32_t)buf[k + 4] << 24 | buf[k + 5] << 16 | buf[k + 6] << 8 | buf[k + 7]) != IDCODE)
-		return "芯片型号不符：本板是 LFE5U-25F。";
+		return T("芯片型号不符：本板是 LFE5U-25F。");
 
 	/* 完整的文件以 ISC_PROGRAM_DONE 加若干 FF 结尾 */
 	if (!read_at(size - tail, tail))
-		return "读取失败。请检查 SD 卡。";
+		return T("读取失败。请检查 SD 卡。");
 	for (i = tail; i > 0 && buf[i - 1] == 0xFF; i--)
 		;
 	if (i < 4 || memcmp(buf + i - 4, done, 4))
-		return "文件不完整：缺少结尾。";
+		return T("文件不完整：缺少结尾。");
 	return NULL;
 }
 
@@ -66,48 +67,48 @@ static const char *program(uint32_t start, uint32_t len)
 	uint32_t pos, n;
 
 	for (pos = 0; pos < PAD + len; pos += ERASE) {
-		ui_progress(TITLE, "1/3 擦除", pos, PAD + len);
+		ui_progress(TITLE, T("1/3 擦除"), pos, PAD + len);
 		if (!hal_flash_erase(APP_ADDR + pos, 1))
-			return "擦除失败。";
+			return T("擦除失败。");
 	}
 	for (pos = 0; pos < len; pos += n) {
 		n = len - pos < BLOCK ? len - pos : BLOCK;
 		if (pos % ERASE == 0)
-			ui_progress(TITLE, "2/3 写入", pos, len);
+			ui_progress(TITLE, T("2/3 写入"), pos, len);
 		if (!read_at(start + pos, n))
-			return "读取失败。请检查 SD 卡。";
+			return T("读取失败。请检查 SD 卡。");
 		if (!hal_flash_write(APP_ADDR + PAD + pos, buf, n))
-			return "写入 Flash 失败。";
+			return T("写入 Flash 失败。");
 	}
 	/* 重新读一遍文件，与 Flash 比对：同时查出读卡和写入的错误 */
 	for (pos = 0; pos < len; pos += n) {
 		n = len - pos < BLOCK ? len - pos : BLOCK;
 		if (pos % ERASE == 0)
-			ui_progress(TITLE, "3/3 校验", pos, len);
+			ui_progress(TITLE, T("3/3 校验"), pos, len);
 		if (!read_at(start + pos, n))
-			return "读取失败。请检查 SD 卡。";
+			return T("读取失败。请检查 SD 卡。");
 		if (memcmp(buf, hal_flash(APP_ADDR + PAD + pos), n))
-			return "校验不一致。";
+			return T("校验不一致。");
 	}
 	return NULL;
 }
 
 void run_bitstream(const char *path)
 {
-	static char text[PATH_MAX_LEN + 128];
+	static char text[PATH_MAX_LEN + 512];
 	const char *error;
-	uint32_t    size, start;
+	uint32_t    size, start = 0;
 
 	if (f_open(&file, path, FA_READ) != FR_OK) {
-		ui_text(TITLE, "打不开文件。请检查 SD 卡。");
+		ui_text(TITLE, T("打不开文件。请检查 SD 卡。"));
 		return;
 	}
 	size  = f_size(&file);
 	error = check(size, &start);
 	hal_log("[run] %s, %lu bytes, check: %s\n", path, (unsigned long)size, error ? error : "ok"); /* 串口日志 */
 	if (!error) {
-		snprintf(text, sizeof(text), "%s\n写入后重启进入。\n断电再上电可回到本系统。", path);
-		if (!ui_confirm("运行比特流", text)) {
+		snprintf(text, sizeof(text), T("%s\n写入后重启进入。\n断电再上电可回到本系统。"), path);
+		if (!ui_confirm(T("运行比特流"), text)) {
 			f_close(&file);
 			hal_log("[run] cancelled\n");
 			return;
@@ -117,17 +118,17 @@ void run_bitstream(const char *path)
 	}
 	f_close(&file);
 	if (error) {
-		snprintf(text, sizeof(text), "%s\n没有重启。", error);
+		snprintf(text, sizeof(text), T("%s\n没有重启。"), error);
 		ui_text(TITLE, text);
 		return;
 	}
 
 	ui_frame(TITLE, "");
-	gfx_text(20, 100, LCD_W - 40, "正在重启…", C_TEXT, 1);
+	gfx_text(20, 100, LCD_W - 40, T("正在重启…"), C_TEXT, 1);
 	gfx_flush();
 	hal_reboot();
 	hal_log("[run] still running\n");
-	ui_text(TITLE, "比特流已写好，但没有重启。\n请检查飞线：R48 的 2 号焊盘经电阻接排针 38 脚。");
+	ui_text(TITLE, T("比特流已写好，但没有重启。\n请检查飞线：R48 的 2 号焊盘经电阻接排针 38 脚。"));
 }
 
 static void item(int i, char *left, char *right)
@@ -148,10 +149,10 @@ void app_programs(void)
 		int  n = dir_read(BIT_DIR, true, &truncated), i;
 
 		if (n <= 0) {
-			ui_text(TITLE, "没有找到程序。\n请在 SD 卡根目录建 bit 文件夹，放入 LFE5U-25F 的 .bit 文件。");
+			ui_text(TITLE, T("没有找到程序。\n请在 SD 卡根目录建 bit 文件夹，放入 LFE5U-25F 的 .bit 文件。"));
 			return;
 		}
-		i = ui_list(TITLE, truncated ? "只列出前 512 项　K0：返回" : "按下：运行　K0：返回", n, item,
+		i = ui_list(TITLE, truncated ? T("只列出前 512 项　K0：返回") : T("按下：运行　K0：返回"), n, item,
 		            &sel, 0);
 		if (i < 0)
 			return;

@@ -4,6 +4,7 @@
 
 #include "apps.h"
 #include "fs.h"
+#include "lang.h"
 #include "ui.h"
 
 #define TEXT_MAX 65536 /* 文本文件最多显示的字节数 */
@@ -22,14 +23,14 @@ static void entry_item(int i, char *left, char *right)
 {
 	strcpy(left, dir_list[i]->name);
 	if (dir_list[i]->dir)
-		strcpy(right, "目录 >");
+		strcpy(right, T("目录 >"));
 	else
 		size_text(right, dir_list[i]->size);
 }
 
 static void view_text(const char *path, const char *name)
 {
-	static char text[TEXT_MAX + 64];
+	static char text[TEXT_MAX + 256];
 	static FIL  file;
 	UINT        n = 0;
 	FRESULT     r = f_open(&file, path, FA_READ);
@@ -37,46 +38,46 @@ static void view_text(const char *path, const char *name)
 	if (r == FR_OK) {
 		r = f_read(&file, text, TEXT_MAX, &n);
 		if (r == FR_OK && f_size(&file) > n)
-			strcpy(text + n, "\n（文件过长，只显示前 64 KB）");
+			strcpy(text + n, T("\n（文件过长，只显示前 64 KB）"));
 		else
 			text[n] = 0;
 		f_close(&file);
 	}
 	if (r != FR_OK)
-		ui_text(name, "读取失败。请检查 SD 卡。");
+		ui_text(name, T("读取失败。请检查 SD 卡。"));
 	else if (memchr(text, 0, n))
-		ui_text(name, "这不是文本文件。");
+		ui_text(name, T("这不是文本文件。"));
 	else
-		ui_text(name, n ? text : "（空文件）");
+		ui_text(name, n ? text : T("（空文件）"));
 }
 
 static void view_info(const char *path)
 {
 	static FILINFO info;
-	static char    text[PATH_MAX_LEN + 128];
+	static char    text[PATH_MAX_LEN + 512];
 
 	if (f_stat(path, &info) != FR_OK) {
-		ui_text("属性", "读取失败。请检查 SD 卡。");
+		ui_text(T("属性"), T("读取失败。请检查 SD 卡。"));
 		return;
 	}
-	snprintf(text, sizeof(text), "路径：%s\n大小：%lu 字节\n修改：%d-%02d-%02d %02d:%02d\n只读：%s",
+	snprintf(text, sizeof(text), T("路径：%s\n大小：%lu 字节\n修改：%d-%02d-%02d %02d:%02d\n只读：%s"),
 	         path, (unsigned long)info.fsize, 1980 + (info.fdate >> 9), info.fdate >> 5 & 15,
 	         info.fdate & 31, info.ftime >> 11, info.ftime >> 5 & 63,
-	         info.fattrib & AM_RDO ? "是" : "否");
-	ui_text("属性", text);
+	         info.fattrib & AM_RDO ? T("是") : T("否"));
+	ui_text(T("属性"), text);
 }
 
 static void delete_file(const char *path, const char *name)
 {
-	static char text[PATH_MAX_LEN];
+	static char text[PATH_MAX_LEN + 512];
 	FRESULT     r;
 
-	snprintf(text, sizeof(text), "删除后不能恢复：\n%s", name);
-	if (!ui_confirm("删除文件", text))
+	snprintf(text, sizeof(text), T("删除后不能恢复：\n%s"), name);
+	if (!ui_confirm(T("删除文件"), text))
 		return;
 	r = f_unlink(path);
 	if (r != FR_OK)
-		ui_text("删除文件", r == FR_DENIED ? "没有删除：文件是只读的。" : "删除失败。请检查 SD 卡。");
+		ui_text(T("删除文件"), r == FR_DENIED ? T("没有删除：文件是只读的。") : T("删除失败。请检查 SD 卡。"));
 }
 
 static bool menu_bit;
@@ -84,14 +85,14 @@ static bool menu_bit;
 static void action_item(int i, char *left, char *right)
 {
 	static const char *const name[] = {"运行（重启进入）", "查看文本", "属性", "删除"};
-	strcpy(left, name[menu_bit ? i : i + 1]);
+	strcpy(left, T(name[menu_bit ? i : i + 1]));
 }
 
 static void file_menu(const char *path, const char *name)
 {
 	int sel  = 0, i;
 	menu_bit = is_bit(name);
-	i        = ui_list(name, "按下：执行　K0：返回", menu_bit ? 4 : 3, action_item, &sel, 0);
+	i        = ui_list(name, T("按下：执行　K0：返回"), menu_bit ? 4 : 3, action_item, &sel, 0);
 	if (i < 0)
 		return;
 	switch (menu_bit ? i : i + 1) {
@@ -132,9 +133,9 @@ void app_files(void)
 			continue;
 		}
 		i = ui_list(path,
-		            n == 0      ? "空目录　K0：上一级"
-		            : truncated ? "只列出前 512 项　K0：上一级"
-		                        : "按下：打开　K0：上一级",
+		            n == 0      ? T("空目录　K0：上一级")
+		            : truncated ? T("只列出前 512 项　K0：上一级")
+		                        : T("按下：打开　K0：上一级"),
 		            n, entry_item, &sel, 0);
 		len = strlen(path);
 		if (i < 0) {
@@ -153,7 +154,7 @@ void app_files(void)
 		}
 		strcpy(name, dir_list[i]->name);
 		if (!path_join(path, name)) {
-			ui_text("文件管理", "路径太长，打不开。");
+			ui_text(T("文件管理"), T("路径太长，打不开。"));
 			continue;
 		}
 		if (dir_list[i]->dir) {

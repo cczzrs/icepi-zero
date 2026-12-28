@@ -1,15 +1,15 @@
 # icepi-os
 
 Icepi Zero v1.3 的小系统：2.4 寸 320×240 ST7789 屏（4 线 SPI）+ EC11 旋钮 + K0 按键。
-LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，中文界面。
+LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，界面支持 14 种语言，默认简体中文。
 
-<img src="../../gallery/icepi-os-front.jpg" width="360" alt="icepi-os 主菜单">
+<img src="../../gallery/icepi-os-ui.png" width="560" alt="icepi-os 界面截图">
 
 旋钮转动 = 移动，按下 = 确定，K0 = 返回。
 
 | 应用 | 功能 |
 |---|---|
-| 系统设置 | 亮度、旋转 180°、反色、旋钮反向、恢复默认；存 Flash |
+| 系统设置 | 语言、亮度、旋转 180°、反色、旋钮反向、恢复默认、关于；存 Flash |
 | 文件管理 | 浏览 microSD 卡（FAT32）、看属性、看 UTF-8 文本（前 64 KB）、删除文件、运行 `.bit` |
 | 硬件资源 | 主频、内存、SD 卡容量、FPGA 资源、运行时间、旋钮状态、LED 测试 |
 | 自定义程序 | 列出 SD 卡 `/bit/` 里的 `.bit`，选中后写入 Flash 程序区并重启进入 |
@@ -27,7 +27,7 @@ LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，中文界面。
 | DC | 29 | E1 | | PUSH | 19 | L2 |
 | GND | 39 | GND | | K0 | 37 | D4 |
 
-<img src="../../gallery/icepi-os-back.jpg" width="360" alt="背面接线">
+<img src="../../gallery/icepi-os-back.jpg" width="640" alt="背面接线">
 
 屏板可以直接插在排针奇数侧：GND 对 39，K0 对 17。SCL、SDA、RES、DC、CS、A、B、PUSH、GND 这 9 根正好对上；
 VCC、BLK、K0 分别落在 37、25（GND）、17（3.3V），不能直接用，要各飞一根线（图中红、白、黄）：
@@ -90,11 +90,28 @@ pip install meson ninja pyserial
 运行前会检查前导码、芯片 ID（LFE5U-25F）和文件结尾，写入后重读文件与 Flash 比对，有一项不过就不重启。
 检查不出比特流是不是为别的板子编译的。比特流如果把排针 38 驱动为低，会反复重启，断电即可返回。
 
+"关于"有两个值：`0-0.cc`（默认）和 `CONG`。设为 `CONG` 时关闭首页的放大镜效果，图标始终最大。
+
+## 多语言
+
+在"系统设置"的第一项"语言 / Language"里选：简体中文、繁體中文、日本語、한국어、English、Español、हिन्दी、العربية、
+Português、Français、Русский、Deutsch、Tiếng Việt、Italiano。选错了也能找回来：这一项总带着英文 Language。
+译文由 AI 翻译，没有经过母语者校对。
+
+- 源码里直接写简体中文原文 `T("...")`，译文在 `tools/strings.json`。
+- 改了译文或加了文字，要用 `tools/mkfont.py` 重新生成 `strings.c`、`font.bin` 和 `small.bin`（底栏小字），用法见文件开头。
+  生成时检查有没有漏译、格式符是否一致、字库是否缺字；`make test` 会用每种语言走一遍所有页面，文字被截断就报错。
+- 印地文和阿拉伯文的字形随上下文变化，由生成工具在电脑上按词排好形，板子只负责画。
+  所以这两种文字的文件名和文本文件内容显示不了，只有界面文字能显示；其他语言都能显示。
+
 ## 加应用
 
 写一个 `firmware/app_xxx.c`，在 `apps.h` 声明 `void app_xxx(void);`，在 `main.c` 的 `apps[]` 加一行，
-在 `firmware/Makefile` 的 `OBJECTS` 加 `app_xxx.o`。控件见 `ui.h`，画图见 `gfx.h`，读写 SD 卡见 `fs.h`。
+在 `firmware/Makefile` 的 `OBJECTS` 加 `app_xxx.o`。
+图标是 `tools/icons/` 里的 SVG 线条图：新图标画好后加进 `tools/mkicons.py` 的 `ICONS` 和 `gfx.h` 的 `ICON_*`，再运行 `mkicons.py`。
+控件见 `ui.h`，画图见 `gfx.h`，读写 SD 卡见 `fs.h`。
 
 ## 许可
 
-`firmware/font.bin` 由 GNU Unifont 18.0.02 生成（SIL OFL 1.1），方法见 `tools/mkfont.py`。
+`firmware/font.bin` 和 `small.bin` 由 GNU Unifont 18.0.02 和 Noto Sans（含 CJK、Devanagari、Arabic）生成（都是 SIL OFL 1.1），
+方法见 `tools/mkfont.py`。

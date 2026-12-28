@@ -17,8 +17,25 @@ int      gfx_char_width(uint32_t c); /* 0、8、16 或 32（制表符） */
 int      gfx_text_width(const char *s);
 
 void gfx_rect(int x, int y, int w, int h, uint16_t color);
-/* 透明背景；超过 max_w 时截断并加省略号 */
+/* 透明背景；超过 max_w 时截断并加省略号。含阿拉伯文时从右往左，并靠右对齐 */
 void gfx_text(int x, int y, int max_w, const char *s, uint16_t color, int scale);
+/* 线条图标，由 tools/mkicons.py 从 SVG 生成。size 是 ICON_MIN 到 ICON_MAX，步长 ICON_STEP。
+ * 边缘与已有的底色混合 */
+enum { ICON_SETTINGS, ICON_FILES, ICON_HARDWARE, ICON_PROGRAMS };
+#define ICON_MIN  40
+#define ICON_MAX  68
+#define ICON_STEP 4
+void gfx_icon(int x, int y, int icon, int size, uint16_t color);
+
+/* 底栏的 12 像素平滑小字；只有 small.bin 里的字，见 tools/mkfont.py */
+int  gfx_small_width(const char *s);
+void gfx_small(int x, int y, int max_w, const char *s, uint16_t color);
+
+/* 线条和选中行的底色都用它画：全程一样粗、一样亮，只在两端 STRIP_FADE 像素内渐变到消失。
+ * 长的一边是走向。只画前 shown 个像素，但渐变按整条的长度算（进度条用） */
+#define STRIP_FADE 24
+void gfx_strip(int x, int y, int w, int h, uint16_t color, int shown);
+
 void gfx_flush(void);      /* 只发送与屏上不同的行 */
 void gfx_invalidate(void); /* 下次 gfx_flush 发送整屏 */
 

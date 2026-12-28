@@ -6,6 +6,7 @@
 
 #include "fs.h"
 #include "hal.h"
+#include "lang.h"
 #include "ui.h"
 
 /* 协议（一问一答，电脑等到应答才发下一帧，所以不需要流控）：
@@ -21,7 +22,7 @@
 #define FRAME     4096
 #define TIMEOUT   2000 /* 帧内两个字节的最大间隔，毫秒 */
 #define RETRIES   5
-#define TITLE     "USB 传文件"
+#define TITLE     T("USB 传文件")
 
 static FIL     file;
 static uint8_t buf[FRAME + 4];

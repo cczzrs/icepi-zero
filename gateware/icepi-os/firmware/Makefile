@@ -6,7 +6,7 @@ include $(SOC_DIRECTORY)/software/common.mak
 
 OUT     := $(BUILD)/firmware
 OBJECTS := $(addprefix $(OUT)/, crt0.o main.o hal_icepi.o sd.o gfx.o ui.o fs.o usb.o font.o \
-             app_settings.o app_files.o app_hardware.o app_programs.o ff.o ffunicode.o)
+             app_settings.o app_files.o app_hardware.o app_programs.o lang.o strings.o ff.o ffunicode.o)
 FATFS   := $(addprefix $(OUT)/fatfs/, ff.c ff.h ffunicode.c diskio.h ffconf.h)
 
 CFLAGS += -O2 -I$(OUT) -I$(OUT)/fatfs -I.
@@ -23,7 +23,7 @@ $(OUT)/resources.h: $(BUILD)/build.log ../tools/mkresources.py | $(OUT)/fatfs/ff
 	$(PYTHON) ../tools/mkresources.py $(BUILD)/build.log $(RES_CSR) > $@
 
 $(OBJECTS): | $(FATFS) $(OUT)/resources.h
-$(OUT)/font.o: font.bin
+$(OUT)/font.o: font.bin small.bin icons.bin
 
 $(OUT)/%.o: %.c
 	$(compile)

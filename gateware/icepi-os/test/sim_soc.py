@@ -49,7 +49,7 @@ class SimSoC(SoCCore):
         # 时钟常数取 1 MHz：毫秒级等待缩短 50 倍，其余行为不变
         SoCCore.__init__(self, platform, int(1e6), uart_name="stub",
             integrated_rom_size=0, cpu_reset_address=0x40000000,
-            integrated_main_ram_size=0x100000, integrated_main_ram_init=main_ram_init)
+            integrated_main_ram_size=0x200000, integrated_main_ram_init=main_ram_init)
         self.crg = CRG(platform.request("sys_clk"), platform.request("sys_rst"))
         self.leds = LedChaser(platform.request("user_led"), self.sys_clk_freq)
         add_peripherals(self)

@@ -1,6 +1,6 @@
 # icepi-os：Icepi Zero 上的旋钮小系统
 
-给 [Icepi Zero](https://github.com/cheyao/icepi-zero) FPGA 开发板做的一个带屏幕和旋钮的小系统：上电就进中文菜单，能管理 SD 卡文件、查看硬件状态，还能**从菜单里选一个 FPGA 比特流，写入后自动重启进入**。断电再上电，又回到菜单。
+给 [Icepi Zero](https://github.com/cheyao/icepi-zero) FPGA 开发板做的一个带屏幕和旋钮的小系统：上电就进菜单（14 种界面语言，默认简体中文），能管理 SD 卡文件、查看硬件状态，还能**从菜单里选一个 FPGA 比特流，写入后自动重启进入**。断电再上电，又回到菜单。
 
 *A tiny menu system for the Icepi Zero FPGA board: ST7789 screen, EC11 knob, SD card files, and an on-device bitstream launcher. Docs are in Chinese; the original board README follows below.*
 
@@ -8,19 +8,27 @@
 
 ## 成品
 
-<img src="gallery/icepi-os-front.jpg" width="420" alt="icepi-os 运行中：屏幕显示主菜单，上方是旋钮和 K0 按键，下方是 Icepi Zero 开发板">
+<img src="gallery/icepi-os-front.jpg" width="720" alt="icepi-os 运行中：中间的屏幕显示主菜单，左边是旋钮和 K0 按键，右边是 Icepi Zero 开发板">
 
-正面。上半部分是 2.4 寸 320×240 的 ST7789 屏，屏板上带一个 EC11 旋钮和一个 K0 按键；下半部分是 Icepi Zero。屏幕上是主菜单，四个应用依次是系统设置、文件管理、硬件资源、自定义程序，蓝框是当前选中项。界面是横屏的，使用时把整机横过来，旋钮在右手边。
+正面。左半部分是 2.4 寸 320×240 的 ST7789 屏，屏板上带一个 EC11 旋钮和一个 K0 按键；右半部分是 Icepi Zero。屏幕上是主菜单，四个应用是系统设置、文件管理、硬件资源、自定义程序，当前选中系统设置：整格白底，图标放大。界面其实只有黑白灰，照片里的蓝紫色和条纹是拍屏幕时产生的。
+
+照片里打开了“屏幕旋转 180°”，所以旋钮在左手边；不打开时画面倒过来，旋钮在右手边。
 
 - 旋钮：转动选择，按下确定。K0：返回。
-- 左侧插着 microSD 卡，存放文件和比特流。
-- 标着 Flash 的 USB-C 口接电脑：供电、烧录、往 SD 卡传文件，都用这一根线。
+- 右下角插着 microSD 卡，存放文件和比特流。
+- 标着 Flash 的 USB-C 口（右边插着线的那个）接电脑：供电、烧录、往 SD 卡传文件，都用这一根线。
+
+## 界面
+
+<img src="gallery/icepi-os-ui.png" width="640" alt="界面截图：主菜单、语言选择和确认弹窗">
+
+只用黑白灰：黑底，用细线分隔，线条只在靠近交叉处和屏幕边缘时变细、消失。选中的格子或行是同样画法的白底黑字，首页选中的图标还会像放大镜一样放大；把系统设置里的“关于”改成 CONG，就关闭这个效果，图标始终最大。图标是矢量线条图标。上排是主菜单的两种选中状态，下排是语言列表和运行比特流前的确认。
 
 ## 功能
 
 | 应用 | 能做什么 |
 |---|---|
-| 系统设置 | 亮度、屏幕旋转 180°、反色、旋钮方向，断电不丢 |
+| 系统设置 | 界面语言（14 种）、亮度、屏幕旋转 180°、反色、旋钮方向、首页图标是否放大，断电不丢 |
 | 文件管理 | 浏览 SD 卡（FAT32）、看文本、看属性、删除文件 |
 | 硬件资源 | 主频、内存、SD 卡容量、FPGA 资源占用、运行时间、LED 测试 |
 | 自定义程序 | 列出 SD 卡 `/bit/` 里的比特流，检查、写入、校验后重启进入 |
@@ -33,9 +41,9 @@ make -C gateware/icepi-os put FILES="my_design.bit"
 
 ## 接线
 
-<img src="gallery/icepi-os-back.jpg" width="420" alt="背面接线：屏板直接插在排针上，另有红、黄、白三根飞线">
+<img src="gallery/icepi-os-back.jpg" width="720" alt="背面接线：屏板直接插在排针上，另有红、黄、白三根飞线">
 
-背面。屏板的 12 根针**直接插在排针的奇数侧（39～17 脚）**，不用转接板。其中 9 根正好对上可用的脚；剩下 3 根落在不能用的脚上，各飞一根线：
+背面。左边蓝色的是屏板，右边绿色的是 Icepi Zero。屏板的 12 根针**直接插在排针的奇数侧（39～17 脚）**，不用转接板。其中 9 根正好对上可用的脚；剩下 3 根落在不能用的脚上，各飞一根线：
 
 | 飞线 | 信号 | 直插时落在 | 改接到 |
 |---|---|---|---|
@@ -43,7 +51,7 @@ make -C gateware/icepi-os put FILES="my_design.bit"
 | 白 | BLK 背光 | 25（GND） | 13 |
 | 黄 | K0 按键 | 17（3.3V） | 37 |
 
-绿色板子中间、透明胶固定着的细蓝线，是切换比特流用的：v1.3 的 FPGA 没有连到自己的重载引脚 PROGRAMN，这根线把它引到排针 38。不焊这根线，其他功能照常能用。
+绿色板子上、透明胶固定着的细蓝线，是切换比特流用的：v1.3 的 FPGA 没有连到自己的重载引脚 PROGRAMN，这根线把它引到排针 38。不焊这根线，其他功能照常能用。
 
 完整引脚表、飞线的电阻取值和注意事项见[接线说明](gateware/icepi-os/README.md#接线断电操作vcc-只接-33v)。
 
@@ -65,9 +73,9 @@ Icepi Zero v1.3，树莓派 Zero 大小的开源 FPGA 开发板，由 [cheyao](h
 ## 怎么实现的
 
 - **硬件逻辑**：[LiteX](https://github.com/enjoy-digital/litex) 搭的 SoC，自己写了屏幕输出和旋钮解码两个模块。
-- **固件**：C 语言，含界面、SD 卡驱动和 USB 传文件，中文字库来自 GNU Unifont。
+- **固件**：C 语言，含界面、SD 卡驱动和 USB 传文件，字库来自 GNU Unifont 和 Noto。
 - **切换比特流**：系统自己占 Flash 开头，选中的比特流写到单独的程序区，互不覆盖，切换失败也能断电返回。
-- **测试**：34 项，包括在电脑上直接运行固件，以及用真实 SoC 逻辑加屏、SD 卡、Flash 模型的整机仿真。
+- **测试**：38 项，包括在电脑上直接运行固件，以及用真实 SoC 逻辑加屏、SD 卡、Flash 模型的整机仿真。
 
 构建、烧录、加应用的方法都在 [gateware/icepi-os/README.md](gateware/icepi-os/README.md)。
 

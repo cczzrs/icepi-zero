@@ -31,6 +31,7 @@
 
 extern int  firmware_main(void);
 extern void gfx_flush_real(void);
+extern void gfx_small_real(int x, int y, int max_w, const char *s, uint16_t color);
 extern void gfx_text_real(int x, int y, int max_w, const char *s, uint16_t color, int scale);
 
 static FILE    *sd;
@@ -43,6 +44,7 @@ static bool     corrupt;
 static int      enc, keys;
 static uint32_t ms;
 static char     screen[65536];
+static bool     changing; /* 上次读旋钮之后屏幕变过（动画还在走） */
 static bool     idle; /* 画完并发送后才推进脚本 */
 
 /* ---------------------------------------------------------------- 屏幕 */
@@ -50,6 +52,8 @@ static bool     idle; /* 画完并发送后才推进脚本 */
 void gfx_text(int x, int y, int max_w, const char *s, uint16_t color, int scale)
 {
 	idle = false;
+	if (gfx_text_width(s) * scale > max_w)
+		printf("CLIP %d/%d %s\n", gfx_text_width(s) * scale, max_w, s);
 	if (x < 0 || y < 0 || x + max_w > LCD_W || y + 16 * scale > LCD_H) {
 		printf("ERROR 文字越界 x=%d y=%d w=%d %s\n", x, y, max_w, s);
 		exit(1);
@@ -64,6 +68,23 @@ void gfx_flush(void)
 {
 	gfx_flush_real();
 	idle = true;
+}
+
+void gfx_small(int x, int y, int max_w, const char *s, uint16_t color)
+{
+	idle = false;
+	if (gfx_small_width(s) > max_w)
+		printf("CLIP %d/%d %s\n", gfx_small_width(s), max_w, s);
+	for (const char *p = s; *p;) { /* 每个字小字库里都要有 */
+		const char *q = p;
+		char        one[8] = "";
+		utf8_next(&p);
+		memcpy(one, q, p - q);
+		if (!gfx_small_width(one))
+			printf("CLIP 小字库缺字 %s\n", one);
+	}
+	snprintf(screen + strlen(screen), sizeof(screen) - strlen(screen), "|%s", s);
+	gfx_small_real(x, y, max_w, s, color);
 }
 
 static void snapshot(const char *name)
@@ -96,6 +117,7 @@ void hal_lcd_flush(int y0, int y1)
 {
 	if (y0 < 0 || y1 > LCD_H || y0 >= y1)
 		exit(1);
+	changing = true;
 }
 
 /* ---------------------------------------------------------------- USB 串口 */
@@ -188,6 +210,10 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 
 	if (!idle)
 		return enc;
+	if (changing) {
+		changing = false;
+		return enc;
+	}
 	if (!started) {
 		started = true;
 		return enc;

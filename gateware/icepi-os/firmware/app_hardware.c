@@ -5,6 +5,7 @@
 #include "apps.h"
 #include "fs.h"
 #include "hal.h"
+#include "lang.h"
 #include "resources.h" /* 由 tools/mkresources.py 从构建日志生成 */
 #include "ui.h"
 
@@ -20,7 +21,7 @@ static void item(int i, char *left, char *right)
 	};
 	uint32_t s = hal_ms() / 1000;
 
-	strcpy(left, name[i]);
+	strcpy(left, T(name[i]));
 	switch (i) {
 	case 0: strcpy(right, "VexRiscv RV32IM"); break;
 	case 1: snprintf(right, UI_RIGHT, "%d MHz", RES_CLOCK_MHZ); break;
@@ -36,8 +37,8 @@ static void item(int i, char *left, char *right)
 		         (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
 		break;
 	case 10: snprintf(right, UI_RIGHT, "%d", hal_encoder()); break;
-	case 11: strcpy(right, hal_keys() & KEY_PUSH ? "按下" : "松开"); break;
-	case 12: snprintf(right, UI_RIGHT, led ? "LED %d 亮" : "全灭", led - 1); break;
+	case 11: strcpy(right, hal_keys() & KEY_PUSH ? T("按下") : T("松开")); break;
+	case 12: snprintf(right, UI_RIGHT, led ? T("LED %d 亮") : T("全灭"), led - 1); break;
 	}
 }
 
@@ -46,10 +47,10 @@ static void read_sd(void)
 	FATFS  *fs;
 	DWORD   clusters;
 
-	strcpy(sd_total, "无卡或不可读");
+	strcpy(sd_total, T("无卡或不可读"));
 	strcpy(sd_free, "-");
-	ui_frame("硬件资源", "");
-	gfx_text(20, 100, LCD_W - 40, "正在读取 SD 卡…", C_TEXT, 1);
+	ui_frame(T("硬件资源"), "");
+	gfx_text(20, 100, LCD_W - 40, T("正在读取 SD 卡…"), C_TEXT, 1);
 	gfx_flush();
 	if (!fs_try_mount())
 		return;
@@ -66,7 +67,7 @@ void app_hardware(void)
 	led = 0;
 	hal_leds(0);
 	for (;;) {
-		int i = ui_list("硬件资源", "转动：滚动　K0：返回", 13, item, &sel, 200);
+		int i = ui_list(T("硬件资源"), T("转动：滚动　K0：返回"), 13, item, &sel, 200);
 		if (i < 0)
 			break;
 		if (i == 12) {
