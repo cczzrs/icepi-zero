@@ -1,0 +1,148 @@
+#include "fs.h"
+
+#include <string.h>
+
+#include "diskio.h"
+#include "hal.h"
+#include "ui.h"
+
+/* ---------------------------------------------------------------- FatFs 底层接口 */
+
+static DSTATUS status = STA_NOINIT;
+
+static DSTATUS disk_init(BYTE drv)
+{
+	status = hal_sd_init() ? 0 : STA_NOINIT;
+	return status;
+}
+
+static DSTATUS disk_stat(BYTE drv)
+{
+	return status;
+}
+
+static DRESULT disk_rd(BYTE drv, BYTE *buf, LBA_t sector, UINT count)
+{
+	return hal_sd_read(buf, sector, count) ? RES_OK : RES_ERROR;
+}
+
+static DRESULT disk_wr(BYTE drv, const BYTE *buf, LBA_t sector, UINT count)
+{
+	return hal_sd_write(buf, sector, count) ? RES_OK : RES_ERROR;
+}
+
+static DRESULT disk_ctl(BYTE drv, BYTE cmd, void *buf)
+{
+	return cmd == CTRL_SYNC ? RES_OK : RES_PARERR; /* hal_sd_write 返回时已写完 */
+}
+
+static DISKOPS ops = {disk_init, disk_stat, disk_rd, disk_wr, disk_ctl};
+
+/* ---------------------------------------------------------------- 挂载 */
+
+static FRESULT mount(void)
+{
+	static FATFS fs;
+
+	FfDiskOps = &ops;
+	status    = STA_NOINIT; /* 可能换过卡，每次都重新初始化 */
+	return f_mount(&fs, "", 1);
+}
+
+bool fs_try_mount(void)
+{
+	return mount() == FR_OK;
+}
+
+bool fs_mount(void)
+{
+	for (;;) {
+		FRESULT r;
+
+		ui_frame("SD 卡", "");
+		gfx_text(20, 100, LCD_W - 40, "正在读取 SD 卡…", C_TEXT, 1);
+		gfx_flush();
+
+		r = mount();
+		if (r == FR_OK)
+			return true;
+		if (!ui_confirm("SD 卡", r == FR_NOT_READY ? "没有检测到 SD 卡。\n插好卡后选“确定”重试。"
+		                       : r == FR_NO_FILESYSTEM
+		                           ? "卡上没有 FAT32 分区。\n64 GB 以上的卡出厂多为 exFAT，请在电脑上格式化为 FAT32。\n选“确定”重试。"
+		                           : "读卡出错。\n选“确定”重试。"))
+			return false;
+	}
+}
+
+/* ---------------------------------------------------------------- 目录 */
+
+static struct entry pool[DIR_MAX];
+struct entry       *dir_list[DIR_MAX];
+
+static int lower(int c)
+{
+	return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+static int compare(const struct entry *a, const struct entry *b)
+{
+	const unsigned char *p = (const unsigned char *)a->name, *q = (const unsigned char *)b->name;
+
+	if (a->dir != b->dir)
+		return a->dir ? -1 : 1;
+	while (*p && lower(*p) == lower(*q))
+		p++, q++;
+	return lower(*p) - lower(*q);
+}
+
+bool is_bit(const char *name)
+{
+	int n = strlen(name);
+	return n > 4 && name[n - 4] == '.' && lower(name[n - 3]) == 'b' &&
+	       lower(name[n - 2]) == 'i' && lower(name[n - 1]) == 't';
+}
+
+bool path_join(char *path, const char *name)
+{
+	int n = strlen(path);
+	if (n + 1 + strlen(name) >= PATH_MAX_LEN)
+		return false;
+	if (n == 0 || path[n - 1] != '/')
+		path[n++] = '/';
+	strcpy(path + n, name);
+	return true;
+}
+
+int dir_read(const char *path, bool only_bit, bool *truncated)
+{
+	static FILINFO info;
+	DIR            dir;
+	FRESULT        r;
+	int            n = 0;
+
+	*truncated = false;
+	if (f_opendir(&dir, path) != FR_OK)
+		return -1;
+	while ((r = f_readdir(&dir, &info)) == FR_OK && info.fname[0]) {
+		struct entry *e;
+		int           i;
+
+		if (info.fname[0] == '.' || (info.fattrib & (AM_HID | AM_SYS)))
+			continue;
+		if (only_bit && ((info.fattrib & AM_DIR) || !is_bit(info.fname)))
+			continue;
+		if (n == DIR_MAX) {
+			*truncated = true;
+			break;
+		}
+		e = &pool[n];
+		strcpy(e->name, info.fname);
+		e->size = info.fsize;
+		e->dir  = info.fattrib & AM_DIR;
+		for (i = n++; i > 0 && compare(e, dir_list[i - 1]) < 0; i--)
+			dir_list[i] = dir_list[i - 1];
+		dir_list[i] = e;
+	}
+	f_closedir(&dir);
+	return r == FR_OK ? n : -1;
+}

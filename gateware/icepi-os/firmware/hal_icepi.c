@@ -1,0 +1,185 @@
+/* 板上实现：LCD、背光、旋钮、LED、Flash、重载引脚。SD 卡见 sd.c。 */
+#include <generated/csr.h>
+#include <generated/mem.h>
+#include <generated/soc.h>
+#include <libbase/uart.h>
+#include <liblitespi/spiflash.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <system.h>
+
+#include "gfx.h"
+#include "hal.h"
+
+#if APP_ADDR != FLASH_APP || APP_SIZE != FLASH_APP_SIZE || SETTINGS_ADDR != FLASH_SETTINGS
+#error "hal.h 的 Flash 分区与 soc.py 不一致"
+#endif
+
+uint32_t hal_ms(void)
+{
+	timer0_uptime_latch_write(1);
+	return timer0_uptime_cycles_read() / (CONFIG_CLOCK_FREQUENCY / 1000);
+}
+
+/* ---------------------------------------------------------------- LCD */
+
+#define RES_HIGH 1
+#define CS_HIGH  2
+
+#define MADCTL_NORMAL 0x60 /* 横屏：MX | MV */
+#define MADCTL_ROTATE 0xA0 /* 转 180 度：MY | MV */
+
+static void lcd_wait(void)
+{
+	while (lcd_busy_read())
+		;
+}
+
+static void lcd_cmd(uint8_t cmd, const uint8_t *data, int n)
+{
+	lcd_ctrl_write(RES_HIGH);
+	lcd_tx_write(cmd);
+	lcd_wait();
+	for (int i = 0; i < n; i++) {
+		lcd_tx_write(0x100 | data[i]);
+		lcd_wait();
+	}
+	lcd_ctrl_write(RES_HIGH | CS_HIGH);
+}
+
+void hal_lcd_mode(bool rotate, bool invert)
+{
+	uint8_t madctl = rotate ? MADCTL_ROTATE : MADCTL_NORMAL;
+	lcd_cmd(0x36, &madctl, 1);
+	lcd_cmd(invert ? 0x21 : 0x20, NULL, 0);
+}
+
+void hal_lcd_flush(int y0, int y1)
+{
+	uint8_t col[4] = {0, 0, (LCD_W - 1) >> 8, (LCD_W - 1) & 0xFF};
+	uint8_t row[4] = {0, y0, 0, y1 - 1};
+	lcd_cmd(0x2A, col, 4);
+	lcd_cmd(0x2B, row, 4);
+
+	lcd_ctrl_write(RES_HIGH);
+	lcd_tx_write(0x2C);
+	lcd_wait();
+	lcd_base_write((uint32_t)fb[y0]);
+	lcd_length_write((y1 - y0) * LCD_W * 2);
+	lcd_wait();
+	lcd_ctrl_write(RES_HIGH | CS_HIGH);
+}
+
+void hal_lcd_init(void)
+{
+	uint8_t rgb565 = 0x55;
+
+	lcd_ctrl_write(CS_HIGH); /* 硬件复位 */
+	busy_wait(10);
+	lcd_ctrl_write(RES_HIGH | CS_HIGH);
+	busy_wait(120);
+	lcd_cmd(0x11, NULL, 0); /* 退出睡眠 */
+	busy_wait(120);
+	lcd_cmd(0x3A, &rgb565, 1);
+	hal_lcd_mode(false, false);
+	hal_lcd_flush(0, LCD_H); /* 先清屏再开显示 */
+	lcd_cmd(0x29, NULL, 0);
+}
+
+void hal_backlight(int percent)
+{
+	blk_width_write(blk_period_read() / 100 * percent);
+	blk_enable_write(1);
+}
+
+/* ---------------------------------------------------------------- 输入、LED */
+
+int hal_encoder(void)
+{
+	return (int)encoder_count_read();
+}
+
+int hal_keys(void)
+{
+	return encoder_keys_read();
+}
+
+void hal_leds(int mask)
+{
+	leds_out_write(mask);
+}
+
+/* ---------------------------------------------------------------- Flash */
+
+const uint8_t *hal_flash(uint32_t addr)
+{
+	return (const uint8_t *)(SPIFLASH_BASE + addr);
+}
+
+bool hal_flash_erase(uint32_t addr, uint32_t len)
+{
+	if (!flash_range_ok(addr, len))
+		return false;
+	spiflash_erase_range(addr, len);
+	return true;
+}
+
+bool hal_flash_write(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+	/* spiflash_write_stream 每页写后回读比对，出错返回 -1 */
+	return flash_range_ok(addr, len) &&
+	       spiflash_write_stream(addr, (uint8_t *)data, len) == (int)len;
+}
+
+/* ---------------------------------------------------------------- USB 串口 */
+
+#define BAUD 1000000 /* tools/load.py、tools/put.py 用同样的值 */
+
+void hal_uart_init(void)
+{
+#ifdef CSR_UART_PHY_TUNING_WORD_ADDR /* 整机仿真没有真实串口 */
+	busy_wait(5); /* 等 BIOS 的最后几个字符发完 */
+	uart_phy_tuning_word_write(((uint64_t)BAUD << 32) / CONFIG_CLOCK_FREQUENCY);
+#endif
+}
+
+int hal_uart_read(void)
+{
+	int c;
+
+	if (uart_rxempty_read())
+		return -1;
+	c = uart_rxtx_read();
+	uart_ev_pending_write(UART_EV_RX); /* 取出下一字节 */
+	return c;
+}
+
+void hal_uart_write(const char *s, int n)
+{
+	while (n--) {
+		while (uart_txfull_read())
+			;
+		uart_rxtx_write(*s++);
+	}
+}
+
+void hal_log(const char *fmt, ...)
+{
+	char    buf[600];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	hal_uart_write(buf, strlen(buf));
+}
+
+/* ---------------------------------------------------------------- 重启 */
+
+void hal_reboot(void)
+{
+	programn_out_write(0);
+	busy_wait(1000);
+	programn_out_write(1);
+}

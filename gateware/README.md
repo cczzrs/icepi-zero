@@ -18,6 +18,7 @@ Welcome to the firmware folder! You can find numerous examples here:
 - `dvi`: GPDI example
 - `usb`: USB examples
     - `usbmouse`: Shows a GPDI screen with an controllable mouse
+- `icepi-os`: Menu system for a 2.4" ST7789 screen with an EC11 knob: settings, SD card files, hardware info, bitstream launcher (LiteX, docs in Chinese)
 - `third-party`: Third party verilog code
     - `memtest`: Memory tester w/ hdmi output! Pressing the button increases skew, middle row displays memory test cout, bottom row displays the number of bad memory reads.
 
