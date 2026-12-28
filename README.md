@@ -1,3 +1,80 @@
+# icepi-os：Icepi Zero 上的旋钮小系统
+
+给 [Icepi Zero](https://github.com/cheyao/icepi-zero) FPGA 开发板做的一个带屏幕和旋钮的小系统：上电就进中文菜单，能管理 SD 卡文件、查看硬件状态，还能**从菜单里选一个 FPGA 比特流，写入后自动重启进入**。断电再上电，又回到菜单。
+
+*A tiny menu system for the Icepi Zero FPGA board: ST7789 screen, EC11 knob, SD card files, and an on-device bitstream launcher. Docs are in Chinese; the original board README follows below.*
+
+**源码和完整文档：[gateware/icepi-os](gateware/icepi-os/README.md)**
+
+## 成品
+
+<img src="gallery/icepi-os-front.jpg" width="420" alt="icepi-os 运行中：屏幕显示主菜单，上方是旋钮和 K0 按键，下方是 Icepi Zero 开发板">
+
+正面。上半部分是 2.4 寸 320×240 的 ST7789 屏，屏板上带一个 EC11 旋钮和一个 K0 按键；下半部分是 Icepi Zero。屏幕上是主菜单，四个应用依次是系统设置、文件管理、硬件资源、自定义程序，蓝框是当前选中项。界面是横屏的，使用时把整机横过来，旋钮在右手边。
+
+- 旋钮：转动选择，按下确定。K0：返回。
+- 左侧插着 microSD 卡，存放文件和比特流。
+- 标着 Flash 的 USB-C 口接电脑：供电、烧录、往 SD 卡传文件，都用这一根线。
+
+## 功能
+
+| 应用 | 能做什么 |
+|---|---|
+| 系统设置 | 亮度、屏幕旋转 180°、反色、旋钮方向，断电不丢 |
+| 文件管理 | 浏览 SD 卡（FAT32）、看文本、看属性、删除文件 |
+| 硬件资源 | 主频、内存、SD 卡容量、FPGA 资源占用、运行时间、LED 测试 |
+| 自定义程序 | 列出 SD 卡 `/bit/` 里的比特流，检查、写入、校验后重启进入 |
+
+不用拔卡也能传文件：菜单运行时，电脑上一条命令就把文件经 USB 写进板上的 SD 卡，100 KB 约 3 秒。
+
+```bash
+make -C gateware/icepi-os put FILES="my_design.bit"
+```
+
+## 接线
+
+<img src="gallery/icepi-os-back.jpg" width="420" alt="背面接线：屏板直接插在排针上，另有红、黄、白三根飞线">
+
+背面。屏板的 12 根针**直接插在排针的奇数侧（39～17 脚）**，不用转接板。其中 9 根正好对上可用的脚；剩下 3 根落在不能用的脚上，各飞一根线：
+
+| 飞线 | 信号 | 直插时落在 | 改接到 |
+|---|---|---|---|
+| 红 | VCC | 37（普通 IO，不能供电） | 17（3.3V） |
+| 白 | BLK 背光 | 25（GND） | 13 |
+| 黄 | K0 按键 | 17（3.3V） | 37 |
+
+绿色板子中间、透明胶固定着的细蓝线，是切换比特流用的：v1.3 的 FPGA 没有连到自己的重载引脚 PROGRAMN，这根线把它引到排针 38。不焊这根线，其他功能照常能用。
+
+完整引脚表、飞线的电阻取值和注意事项见[接线说明](gateware/icepi-os/README.md#接线断电操作vcc-只接-33v)。
+
+## 用到的板子
+
+<img src="gallery/icepi-tilted-transparent.png" width="560" alt="Icepi Zero v1.3 开发板正面">
+
+Icepi Zero v1.3，树莓派 Zero 大小的开源 FPGA 开发板，由 [cheyao](https://github.com/cheyao) 设计。小系统用到了板上的这些部件：
+
+| 部件 | 在小系统里的用途 |
+|---|---|
+| Lattice ECP5 LFE5U-25F（中间最大的方形芯片） | 运行 VexRiscv 处理器（50 MHz）和屏幕、旋钮等外设 |
+| Winbond W9825G6KH，32 MB SDRAM（右上长方形芯片） | 固件和屏幕画面 |
+| Winbond W25Q128，16 MB Flash（FPGA 左侧） | 存系统、设置和当前选中的比特流 |
+| microSD 卡槽（左侧） | 文件和比特流 |
+| 标着 Flash 的 USB-C 口和旁边的 FTDI 芯片 | 供电、烧录、传文件 |
+| 40 脚排针孔 | 接屏幕、旋钮和按键 |
+
+## 怎么实现的
+
+- **硬件逻辑**：[LiteX](https://github.com/enjoy-digital/litex) 搭的 SoC，自己写了屏幕输出和旋钮解码两个模块。
+- **固件**：C 语言，含界面、SD 卡驱动和 USB 传文件，中文字库来自 GNU Unifont。
+- **切换比特流**：系统自己占 Flash 开头，选中的比特流写到单独的程序区，互不覆盖，切换失败也能断电返回。
+- **测试**：34 项，包括在电脑上直接运行固件，以及用真实 SoC 逻辑加屏、SD 卡、Flash 模型的整机仿真。
+
+构建、烧录、加应用的方法都在 [gateware/icepi-os/README.md](gateware/icepi-os/README.md)。
+
+---
+
+以下是原项目 [cheyao/icepi-zero](https://github.com/cheyao/icepi-zero) 的 README，内容未改动。
+
 # Icepi Zero - The portable FPGA development board
 
 ![](gallery/icepi-in-hand.png)

@@ -3,6 +3,8 @@
 Icepi Zero v1.3 的小系统：2.4 寸 320×240 ST7789 屏（4 线 SPI）+ EC11 旋钮 + K0 按键。
 LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，中文界面。
 
+<img src="../../gallery/icepi-os-front.jpg" width="360" alt="icepi-os 主菜单">
+
 旋钮转动 = 移动，按下 = 确定，K0 = 返回。
 
 | 应用 | 功能 |
@@ -24,6 +26,14 @@ LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，中文界面。
 | RES | 31 | F3 | | B | 21 | J1 |
 | DC | 29 | E1 | | PUSH | 19 | L2 |
 | GND | 39 | GND | | K0 | 37 | D4 |
+
+<img src="../../gallery/icepi-os-back.jpg" width="360" alt="背面接线">
+
+屏板可以直接插在排针奇数侧：GND 对 39，K0 对 17。SCL、SDA、RES、DC、CS、A、B、PUSH、GND 这 9 根正好对上；
+VCC、BLK、K0 分别落在 37、25（GND）、17（3.3V），不能直接用，要各飞一根线（图中红、白、黄）：
+
+- VCC 和 BLK 的针不能插进 37、25，分别用线接到 17、13。
+- K0 从按键的焊点引线到 37。屏板的 K0 针此时插在 17 上，带 3.3V，要断开它和按键之间的走线，否则按下会短路。
 
 **切换比特流需要飞线。** v1.3 的 FPGA 没有连到自己的 PROGRAMN 引脚。在板背面照 v1.4 的电路补上：
 
