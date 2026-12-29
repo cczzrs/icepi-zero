@@ -1094,20 +1094,20 @@
   "vi": "Không tìm thấy thẻ SD.\nHãy lắp thẻ rồi chọn OK để thử lại.",
   "it": "Nessuna scheda SD.\nInserire una scheda e scegliere OK per riprovare."
  },
- "卡上没有 FAT32 分区。\n64 GB 以上的卡出厂多为 exFAT，请在电脑上格式化为 FAT32。\n选“确定”重试。": {
-  "zh-Hant": "卡上沒有 FAT32 分割區。\n64 GB 以上的卡出廠多為 exFAT，請在電腦上格式化為 FAT32。\n選「確定」重試。",
-  "ja": "FAT32 パーティションがありません。\n64 GB 以上のカードは exFAT が多いため、パソコンで FAT32 にフォーマットしてください。\nOK で再試行。",
-  "ko": "FAT32 파티션이 없습니다.\n64 GB 이상 카드는 대부분 exFAT이므로 PC에서 FAT32로 포맷하세요.\n확인을 누르면 다시 시도합니다.",
-  "en": "No FAT32 partition on the card.\nCards of 64 GB and up usually ship as exFAT. Format the card as FAT32 on a computer.\nChoose OK to retry.",
-  "es": "La tarjeta no tiene partición FAT32.\nLas de 64 GB o más suelen venir en exFAT. Formatéela como FAT32 en un ordenador.\nElija OK para reintentar.",
-  "hi": "कार्ड पर FAT32 विभाजन नहीं है।\n64 GB और बड़े कार्ड प्रायः exFAT होते हैं। कंप्यूटर पर FAT32 में फ़ॉर्मेट करें।\nफिर कोशिश के लिए ठीक चुनें।",
-  "ar": "لا يوجد قسم FAT32 على البطاقة.\nالبطاقات بسعة 64 GB فأكثر تأتي غالبا بنظام exFAT لذا هيئها بنظام FAT32 على الحاسوب.\nاختر موافق للمحاولة مجددا.",
-  "pt": "O cartão não tem partição FAT32.\nCartões de 64 GB ou mais costumam vir em exFAT. Formate como FAT32 em um computador.\nEscolha OK para tentar de novo.",
-  "fr": "Pas de partition FAT32 sur la carte.\nLes cartes de 64 Go et plus sont souvent en exFAT. Formatez en FAT32 sur un ordinateur.\nChoisissez OK pour réessayer.",
-  "ru": "На карте нет раздела FAT32.\nКарты от 64 ГБ обычно в exFAT. Отформатируйте карту в FAT32 на компьютере.\nВыберите OK, чтобы повторить.",
-  "de": "Keine FAT32-Partition auf der Karte.\nKarten ab 64 GB sind meist exFAT. Bitte am Computer als FAT32 formatieren.\nOK wiederholt den Versuch.",
-  "vi": "Thẻ không có phân vùng FAT32.\nThẻ từ 64 GB trở lên thường là exFAT. Hãy định dạng thành FAT32 trên máy tính.\nChọn OK để thử lại.",
-  "it": "Nessuna partizione FAT32 sulla scheda.\nLe schede da 64 GB in su sono spesso exFAT. Formattarla in FAT32 su un computer.\nScegliere OK per riprovare."
+ "卡上没有 FAT32 或 exFAT 分区。\n请在电脑上格式化。\n选“确定”重试。": {
+  "zh-Hant": "卡上沒有 FAT32 或 exFAT 分割區。\n請在電腦上格式化。\n選「確定」重試。",
+  "ja": "FAT32 や exFAT のパーティションがありません。\nパソコンでフォーマットしてください。\nOK で再試行。",
+  "ko": "FAT32 또는 exFAT 파티션이 없습니다.\nPC에서 포맷하세요.\n확인을 누르면 다시 시도합니다.",
+  "en": "No FAT32 or exFAT partition on the card.\nFormat the card on a computer.\nChoose OK to retry.",
+  "es": "La tarjeta no tiene partición FAT32 ni exFAT.\nFormatéela en un ordenador.\nElija OK para reintentar.",
+  "hi": "कार्ड पर FAT32 या exFAT विभाजन नहीं है।\nकंप्यूटर पर फ़ॉर्मेट करें।\nफिर कोशिश के लिए ठीक चुनें।",
+  "ar": "لا يوجد قسم FAT32 أو exFAT على البطاقة.\nهيئها على الحاسوب.\nاختر موافق للمحاولة مجددا.",
+  "pt": "O cartão não tem partição FAT32 nem exFAT.\nFormate em um computador.\nEscolha OK para tentar de novo.",
+  "fr": "Pas de partition FAT32 ni exFAT sur la carte.\nFormatez-la sur un ordinateur.\nChoisissez OK pour réessayer.",
+  "ru": "На карте нет раздела FAT32 или exFAT.\nОтформатируйте карту на компьютере.\nВыберите OK, чтобы повторить.",
+  "de": "Keine FAT32- oder exFAT-Partition auf der Karte.\nBitte am Computer formatieren.\nOK wiederholt den Versuch.",
+  "vi": "Thẻ không có phân vùng FAT32 hoặc exFAT.\nHãy định dạng trên máy tính.\nChọn OK để thử lại.",
+  "it": "Nessuna partizione FAT32 o exFAT sulla scheda.\nFormattarla su un computer.\nScegliere OK per riprovare."
  },
  "读卡出错。\n选“确定”重试。": {
   "zh-Hant": "讀卡出錯。\n選「確定」重試。",
@@ -2564,19 +2564,49 @@
   "vi": "Xem ảnh",
   "it": "Vedi immagine"
  },
- "打不开：不是 PNG 图像，或文件已损坏。": {
-  "zh-Hant": "打不開：不是 PNG 圖像，或檔案已損毀。",
-  "ja": "開けません：PNG 画像ではないか、ファイルが壊れています。",
-  "ko": "열 수 없음: PNG 이미지가 아니거나 파일이 손상되었습니다.",
-  "en": "Cannot open: not a PNG image, or the file is damaged.",
-  "es": "No se puede abrir: no es una imagen PNG o está dañada.",
-  "hi": "नहीं खुला: PNG छवि नहीं है या फ़ाइल खराब है।",
-  "ar": "تعذر الفتح: ليست صورة PNG أو أن الملف تالف",
-  "pt": "Não abre: não é uma imagem PNG ou está danificada.",
-  "fr": "Ouverture impossible : pas une image PNG, ou fichier endommagé.",
-  "ru": "Не открыть: это не PNG или файл повреждён.",
-  "de": "Nicht zu öffnen: kein PNG-Bild oder Datei beschädigt.",
-  "vi": "Không mở được: không phải ảnh PNG hoặc tệp bị hỏng.",
-  "it": "Impossibile aprire: non è un'immagine PNG o il file è danneggiato."
+ "打不开：图像格式不支持，或文件已损坏。": {
+  "zh-Hant": "打不開：圖像格式不支援，或檔案已損毀。",
+  "ja": "開けません：対応していない画像形式か、ファイルが壊れています。",
+  "ko": "열 수 없음: 지원하지 않는 이미지 형식이거나 파일이 손상되었습니다.",
+  "en": "Cannot open: image format not supported, or the file is damaged.",
+  "es": "No se puede abrir: formato de imagen no compatible o archivo dañado.",
+  "hi": "नहीं खुला: छवि का प्रारूप समर्थित नहीं है या फ़ाइल खराब है।",
+  "ar": "تعذر الفتح: صيغة الصورة غير مدعومة أو أن الملف تالف",
+  "pt": "Não abre: formato de imagem não suportado ou arquivo danificado.",
+  "fr": "Ouverture impossible : format d'image non pris en charge, ou fichier endommagé.",
+  "ru": "Не открыть: формат не поддерживается или файл повреждён.",
+  "de": "Nicht zu öffnen: Bildformat nicht unterstützt oder Datei beschädigt.",
+  "vi": "Không mở được: định dạng ảnh không được hỗ trợ hoặc tệp bị hỏng.",
+  "it": "Impossibile aprire: formato immagine non supportato o file danneggiato."
+ },
+ "打不开：没有 FAT32 或 exFAT 分区。": {
+  "zh-Hant": "打不開：沒有 FAT32 或 exFAT 分割區。",
+  "ja": "開けません：FAT32 や exFAT のパーティションがありません。",
+  "ko": "열 수 없음: FAT32 또는 exFAT 파티션이 없습니다.",
+  "en": "Cannot open: no FAT32 or exFAT partition.",
+  "es": "No se puede abrir: no hay partición FAT32 ni exFAT.",
+  "hi": "नहीं खुला: FAT32 या exFAT विभाजन नहीं है।",
+  "ar": "تعذر الفتح: لا يوجد قسم FAT32 أو exFAT",
+  "pt": "Não abre: sem partição FAT32 ou exFAT.",
+  "fr": "Ouverture impossible : pas de partition FAT32 ni exFAT.",
+  "ru": "Не открыть: нет раздела FAT32 или exFAT.",
+  "de": "Nicht zu öffnen: keine FAT32- oder exFAT-Partition.",
+  "vi": "Không mở được: không có phân vùng FAT32 hoặc exFAT.",
+  "it": "Impossibile aprire: nessuna partizione FAT32 o exFAT."
+ },
+ "读取失败。请检查 USB 盘。": {
+  "zh-Hant": "讀取失敗。請檢查 USB 碟。",
+  "ja": "読み取り失敗。USB ドライブを確認してください。",
+  "ko": "읽기 실패. USB 드라이브를 확인하세요.",
+  "en": "Read failed. Check the USB drive.",
+  "es": "Error de lectura. Revise la unidad USB.",
+  "hi": "पढ़ना विफल। USB ड्राइव जाँचें।",
+  "ar": "فشلت القراءة. افحص قرص USB",
+  "pt": "Falha na leitura. Verifique a unidade USB.",
+  "fr": "Échec de lecture. Vérifiez le disque USB.",
+  "ru": "Ошибка чтения. Проверьте USB-диск.",
+  "de": "Lesefehler. Bitte USB-Laufwerk prüfen.",
+  "vi": "Đọc thất bại. Hãy kiểm tra ổ USB.",
+  "it": "Lettura non riuscita. Controllare l'unità USB."
  }
 }

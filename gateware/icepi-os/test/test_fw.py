@@ -19,6 +19,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import mkrelease
 from mkrelease import make_manifest
 
+try:
+    import PIL
+except ImportError:
+    PIL = None
+
 HERE  = os.path.dirname(os.path.abspath(__file__))
 ROOT  = os.path.dirname(HERE)
 FW    = os.path.join(ROOT, "firmware")
@@ -103,6 +108,8 @@ def build():
     conf = read(os.path.join(FW, "ffconf.h")).decode()
     conf, n = re.subn(r"(#define FF_USE_MKFS\s+)0", r"\g<1>1", conf)  # 只为建测试镜像
     assert n == 1
+    conf, n = re.subn(r"(#define FF_MIN_GPT\s+)\w+", r"\g<1>0x30000", conf)  # 96 MB 起用 GPT 分区表
+    assert n == 1
     write(os.path.join(OUT, "ffconf.h"), conf.encode())
     write(os.path.join(OUT, "resources.h"), (
         '#define RES_VERSION "1.0.0"\n#define RES_CLOCK_MHZ 50\n#define RES_SDRAM_MB 32\n#define RES_FLASH_MB 16\n'
@@ -111,18 +118,18 @@ def build():
           "-I", OUT, "-I", FW]
     objs = []
     for src, extra in [("main.c", ["-Dmain=firmware_main"]), ("gfx.c", ["-Dgfx_text=gfx_text_real", "-Dgfx_flush=gfx_flush_real", "-Dgfx_small=gfx_small_real"]),
-                       ("ui.c", []), ("fs.c", []), ("clock.c", []), ("png.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []),
+                       ("ui.c", []), ("fs.c", []), ("clock.c", []), ("image.c", []), ("png.c", []), ("jpeg.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []),
                        ("app_hardware.c", []), ("app_programs.c", []), ("app_system.c", []), ("sha256.c", []),
                        ("app_esp32.c", []), ("esp32.c", []), ("usbhost.c", []), ("font.S", []),
                        (os.path.join(OUT, "ff.c"), []), (os.path.join(OUT, "ffunicode.c"), []),
-                       (os.path.join(HERE, "hal_host.c"), []), (os.path.join(HERE, "esp32_model.c"), [])]:
+                       (os.path.join(HERE, "hal_host.c"), []), (os.path.join(HERE, "esp32_model.c"), []), (os.path.join(HERE, "disk_model.c"), [])]:
         obj = os.path.join(OUT, os.path.basename(src) + ".o")
         subprocess.run(cc + extra + ["-c", src, "-o", obj], cwd=FW, check=True)
         objs.append(obj)
     subprocess.run(cc + objs + ["-o", EXE], check=True)
 
 
-def make_image(files, image):
+def make_image(files, image, mkfs="--mkfs"):
     lines, dirs = [], set()
     for i, (name, data) in enumerate(files.items()):
         parts = name.split("/")[:-1]
@@ -134,7 +141,7 @@ def make_image(files, image):
         src = os.path.join(OUT, f"src{i}")
         write(src, data)
         lines.append(f"f {name}\t{src}")
-    subprocess.run([EXE, "--mkfs", image, "-"],
+    subprocess.run([EXE, mkfs, image, "-"],
                    input="\n".join(lines).encode() + b"\n", check=True)
 
 
@@ -186,6 +193,22 @@ def make_png(w, h, color=2, depth=8, interlace=False, level=6, strategy=0, seed=
     for i in range(0, len(data), 700):  # 分成多块，中间夹一个空块
         png += part(b"IDAT", data[i:i + 700]) + (part(b"IDAT", b"") if i == 0 else b"")
     return png + part(b"IEND", b""), want
+
+
+def make_jpeg(w, h, mode="RGB", exif=1, **options):
+    """返回 JPEG 和 Pillow 解出的颜色（已按拍摄方向转正，带上转正后的宽高）。"""
+    import io
+    from PIL import Image, ImageOps
+    a, b = Image.linear_gradient("L").resize((w, h)), Image.radial_gradient("L").resize((w, h))
+    im   = Image.merge("RGB", (a, b, a.transpose(Image.Transpose.ROTATE_180))).convert(mode)
+    im.paste((200, 40, 90) if mode == "RGB" else 200, (0, 0, w//3 + 1, h//4 + 1))  # 看得出方向
+    tags       = Image.Exif()
+    tags[0x112] = exif
+    out = io.BytesIO()
+    im.save(out, "JPEG", exif=tags, **options)
+    im = ImageOps.exif_transpose(Image.open(out)).convert("RGB")
+    raw = im.tobytes()
+    return out.getvalue(), (*im.size, list(zip(raw[::3], raw[1::3], raw[2::3])))
 
 
 def on_screen(w, h, want):
@@ -701,6 +724,28 @@ class TestFiles(FirmwareCase):
             self.assertEqual(self.screen(f"i{i}"), want[i], k)
         self.assertEqual(self.selected_row("list"), 7)
 
+    def assertClose(self, shot, want, limit=5, msg=None):
+        """画面与 want 每个分量平均相差不到 limit：JPEG 各家解出的值允许差一点。"""
+        got = self.screen(shot)
+        self.assertLess(sum(abs(a - b) for a, b in zip(got, want))/len(want), limit, msg)
+
+    @unittest.skipUnless(PIL, "需要 Pillow")
+    def test_jpeg(self):
+        """基线式和渐进式、各种采样、大小和拍摄方向，与 Pillow 的结果对比。"""
+        kinds = [(300, 200, dict(progressive=p, subsampling=c)) for p in (False, True) for c in (0, 1, 2)]
+        kinds += [(w, h, dict(progressive=p, mode=m)) for w, h in ((1, 1), (17, 300), (700, 500), (1400, 900), (2700, 1700))
+                  for p, m in ((False, "RGB"), (True, "RGB"), (True, "L"))]
+        kinds += [(500, 300, dict(exif=o, progressive=o % 2 == 0)) for o in range(1, 9)]
+        kinds += [(300, 200, dict(restart_marker_blocks=7)), (300, 200, dict(quality=100, optimize=True)), (300, 200, dict(quality=5))]
+        files, want = {}, []
+        for i, (w, h, k) in enumerate(kinds):
+            files[f"{i:02}.{'jpg' if i % 2 else 'JPEG'}"], pixels = make_jpeg(w, h, **k)
+            want.append(on_screen(*pixels))
+        make_image(files, self.img)
+        self.run_fw(SD + "".join(f"o o i s:j{i} b n " for i in range(len(kinds))))
+        for i, k in enumerate(kinds):
+            self.assertClose(f"j{i}", want[i], msg=k)
+
     def test_network_view(self):
         """网络上的图像和文本；中断、取消之后还能继续用。"""
         d = os.path.join(self.net, "192.168.1.50", "files", "图片")
@@ -728,17 +773,22 @@ class TestFiles(FirmwareCase):
         make_image({"a.PNG": png, "b.png": b"hello"}, self.img)
         s = self.run_fw(SD + "o s:act b n o o i s:bad b p o f:200 o i s:pulled")
         self.assertEqual(list(self.rows(s["act"])), ["查看图像", "属性", "删除"])
-        self.assertIn("不是 PNG 图像", s["bad"])
+        self.assertIn("格式不支持", s["bad"])
         self.assertIn("请检查 SD 卡", s["pulled"])
 
-    def test_damaged_png(self):
-        """改坏的 PNG：不能越界或卡住（由 ASan 和超时发现）。"""
-        exe = os.path.join(OUT, "png_fuzz")
+    def test_damaged_images(self):
+        """改坏的图像：不能越界或卡住（由 ASan 和超时发现）。"""
+        exe = os.path.join(OUT, "image_fuzz")
         subprocess.run(["cc", "-g", "-O1", "-Wall", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", FW,
-                        os.path.join(HERE, "png_fuzz.c"), os.path.join(FW, "png.c"), "-o", exe], check=True)
-        for i, k in enumerate((dict(color=0), dict(color=3, depth=4, interlace=1), dict(color=6, depth=16), dict(strategy=zlib.Z_FIXED))):
-            path = os.path.join(OUT, "fuzz.png")
-            write(path, make_png(60, 50, **k)[0])
+                        os.path.join(HERE, "image_fuzz.c"), *(os.path.join(FW, f) for f in ("image.c", "png.c", "jpeg.c")), "-o", exe], check=True)
+        good = [make_png(60, 50, **k)[0] for k in (dict(color=0), dict(color=3, depth=4, interlace=1), dict(color=6, depth=16),
+                                                   dict(strategy=zlib.Z_FIXED))]
+        if PIL:
+            good += [make_jpeg(100, 70, **k)[0] for k in (dict(), dict(progressive=True), dict(progressive=True, subsampling=0, exif=6),
+                                                          dict(restart_marker_blocks=3))]
+        for i, data in enumerate(good):
+            path = os.path.join(OUT, "fuzz.img")
+            write(path, data)
             r = subprocess.run([exe, path, "1500", str(i)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr[-3000:])
             self.assertRegex(r.stdout, r"原样 0")
@@ -818,6 +868,127 @@ class TestFiles(FirmwareCase):
                 self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
                 for n in s:
                     os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"esp{i}_{n}.ppm"))
+
+
+class TestDisk(FirmwareCase):
+    """1 号口上的 USB 盘：exFAT、GPT 分区表，只能看；以及 exFAT 的 SD 卡。"""
+    ENTER = "n o n o "  # 主菜单 → 文件管理 → USB 盘
+    WAIT  = "s:x "*250
+
+    @classmethod
+    def setUpClass(cls):
+        cls.png, cls.pixels = make_png(640, 400, seed=3)
+        cls.files = {"照片/很长的目录名 2026/a.png": cls.png, "照片/b.txt": "第一行\n第二行".encode(), "大.txt": b"0123456789\n"*30000,
+                     "run.bit": GOOD, "esp.bin": AGENT, **{f"many/{i:03}.txt": b"%d" % i for i in range(150)}}
+        cls.disk = os.path.join(OUT, "disk.img")
+        make_image(cls.files, cls.disk, "--mkfs-exfat")
+
+    def run_disk(self, script, **env):
+        before = read(self.disk)
+        s = self.run_fw(script, **{"FW_DISK": self.disk, **env})
+        self.assertEqual(read(self.disk), before)
+        return s
+
+    rows = TestFiles.rows
+
+    def check_browse(self, **env):
+        s = self.run_disk("n o s:addr n o s:root o " + "n "*149 + "s:many o o s:text b b n o o s:dir2 b b s:up "
+                          "n o s:bin b n o s:bit n o s:info b n o o s:big", **env)
+        self.assertEqual(self.rows(s["addr"]), {"Icepi Zero": "", "USB Test SSD": "128 MB"})
+        self.assertEqual(list(self.rows(s["root"])), ["many", "照片", "esp.bin", "run.bit", "大.txt"])
+        self.assertIn("|149.txt|3 B", s["many"])
+        self.assertIn("|149", s["text"])
+        self.assertIn("|a.png|", s["dir2"])
+        self.assertEqual(s["up"], s["root"])
+        self.assertEqual(list(self.rows(s["bit"])), ["查看文本", "属性"])  # 不能运行、烧录和删除
+        self.assertEqual(list(self.rows(s["bin"])), ["查看文本", "属性"])
+        self.assertIn("路径：USB Test SSD/run.bit", s["info"])
+        self.assertIn("|0123456789|", s["big"])
+        s = self.run_disk(self.ENTER + "n o o s:deep o o i s:png b s:back", **env)
+        self.assertIn("|a.png|", s["deep"])
+        self.assertEqual(read(os.path.join(OUT, "png.ppm"))[-320*240*3:], on_screen(640, 400, self.pixels))
+        self.assertEqual(s["back"], s["deep"])
+
+    def test_browse(self):
+        self.check_browse()
+
+    def test_errors(self):
+        """USB 偶尔丢包、应答丢失：重发后结果不变。"""
+        for n in ("7", "50"):
+            self.check_browse(FW_DISK_ERRORS=n)
+
+    def test_plug(self):
+        """插上自动多一行，拔掉就消失；浏览时拔掉说明原因，回到上一级。"""
+        s = self.run_disk("U n o s:none U " + self.WAIT + "s:one n o s:root U n o s:pulled b s:back")
+        self.assertNotIn("SSD", s["none"])  # 开头的 U 先拔掉
+        self.assertIn("|USB Test SSD|128 MB", s["one"])
+        self.assertIn("|照片|", s["root"])
+        self.assertIn("请检查 USB 盘", s["pulled"])
+        self.assertEqual(list(self.rows(s["back"])), ["Icepi Zero"])
+
+    def test_unusable(self):
+        """没有认识的分区、没有介质；不是盘的设备不列。"""
+        blank = os.path.join(OUT, "blank.img")
+        write(blank, bytes(1 << 20))
+        s = self.run_fw(self.ENTER + "s:why b s:list", FW_DISK=blank)
+        self.assertIn("没有 FAT32 或 exFAT 分区", s["why"].replace("|", ""))
+        self.assertIn("|USB Test SSD|1 MB", s["list"])
+        s = self.run_disk(self.ENTER + "s:why b s:list", FW_DISK_EMPTY="1")
+        self.assertIn("请检查 USB 盘", s["why"])
+        self.assertIn("|USB Test SSD|无卡或不可读", s["list"])
+        s = self.run_fw("n o s:list", FW_USB1="full")
+        self.assertEqual(list(self.rows(s["list"])), ["Icepi Zero"])
+
+    def test_with_esp(self):
+        """看过 USB 盘之后，ESP32-S3 和网络主机仍能用；插拔 SD 卡不影响。"""
+        esp, net = os.path.join(OUT, "esp.img"), os.path.join(OUT, "net")
+        write(esp, AGENT.ljust(ESP_SIZE, b"\xff"))
+        os.makedirs(os.path.join(net, "192.168.1.50", "files"), exist_ok=True)
+        s = self.run_disk("n o s:addr n n o s:root b s:addr2 p o o s:parts b b n n o s:shares b p p p o n n o s:sd",
+                          FW_ESP=esp, FW_NET=net)
+        self.assertEqual(list(self.rows(s["addr"])), ["Icepi Zero", "ESP32-S3", "USB Test SSD", "NAS-BOX"])
+        self.assertEqual(s["addr2"], s["addr"])
+        self.assertIn("|照片|", s["root"])
+        self.assertIn("|nvs|", s["parts"])
+        self.assertIn("|files|", s["shares"])
+        self.assertIn("|readme.txt|", s["sd"])
+        s = self.run_disk("U n o s:out U " + self.WAIT + "s:in U " + self.WAIT + "s:out2", FW_ESP=esp, FW_NET=net)  # 热插拔
+        self.assertEqual(list(self.rows(s["in"])), ["Icepi Zero", "ESP32-S3", "USB Test SSD", "NAS-BOX"])
+        self.assertEqual(list(self.rows(s["out"])), ["Icepi Zero", "ESP32-S3", "NAS-BOX"])
+        self.assertEqual(s["out2"], s["out"])
+
+    def test_hardware(self):
+        s = self.run_disk("n n o s:list n n n o s:page")
+        self.assertIn("|Test SSD|USB 1", s["list"])
+        self.assertIn("090c:2320", s["page"])
+
+    def test_exfat_card(self):
+        """exFAT 的 SD 卡：看、删除、运行比特流。"""
+        shutil.copy(self.disk, self.img)
+        s = self.run_fw(SD + "n n n n o s:act n n o n o s:deleted o s:bit o n o b s:x")
+        self.assertEqual(list(self.rows(s["act"])), ["查看文本", "属性", "删除"])
+        self.assertEqual(list(self.rows(s["deleted"])), ["many", "照片", "esp.bin", "run.bit"])
+        self.assertIn("REBOOT", self.out)
+        self.assertEqual(self.flash_data(APP + 256, 1000), (b"\xff" + GOOD[GOOD.index(b"\xff\xff\xbd\xb3"):])[1:1001])
+
+    def test_all_languages(self):
+        blank = os.path.join(OUT, "blank.img")
+        write(blank, bytes(1 << 20))
+        for i in range(1, 14):
+            with self.subTest(i):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                self.run_fw("o o " + "n "*i + "o b")
+                s = self.run_fw(self.ENTER + "s:dnofs", FW_DISK=blank)
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                s.update(self.run_disk(self.ENTER + "s:droot U n o s:dpulled b s:dlist"))
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                shutil.copy(blank, self.img)
+                s.update(self.run_fw(SD + "s:dcard"))
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                shutil.copy(os.path.join(OUT, "base.img"), self.img)
+                for n in s:
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"disk{i}_{n}.ppm"))
 
 
 class TestOTA(FirmwareCase):

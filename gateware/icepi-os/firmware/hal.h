@@ -57,6 +57,7 @@ int  hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68
 uint8_t *hal_fast(void);
 
 uint32_t hal_ram_used(void); /* 固件的程序和数据占用的 SDRAM 字节数，从 SDRAM 开头算起 */
+void    *hal_spare(uint32_t *size); /* 其余的 SDRAM，不含栈；内容不保留 */
 
 void hal_reboot(void); /* 拉低 PROGRAMN；1 秒后仍返回说明没有重启 */
 

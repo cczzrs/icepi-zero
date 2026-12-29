@@ -125,6 +125,12 @@ uint32_t hal_ram_used(void)
 	return (uint32_t)_ebss - MAIN_RAM_BASE;
 }
 
+void *hal_spare(uint32_t *size)
+{
+	*size = MAIN_RAM_SIZE - hal_ram_used() - 0x20000; /* 栈在 SDRAM 末尾，留 128 KB */
+	return (void *)(MAIN_RAM_BASE + hal_ram_used());
+}
+
 /* ---------------------------------------------------------------- Flash */
 
 const uint8_t *hal_flash(uint32_t addr)

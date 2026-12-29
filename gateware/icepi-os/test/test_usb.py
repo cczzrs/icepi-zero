@@ -36,10 +36,13 @@ class TestUSB(unittest.TestCase):
         test_fw.build()
         os.makedirs(WORK)
         test_fw.make_image({"bit/old.bit": OLD, "说明.txt": b"keep"}, os.path.join(WORK, "base.img"))
+        test_fw.make_image({"bit/old.bit": OLD, "说明.txt": b"keep"}, os.path.join(WORK, "exfat.img"), "--mkfs-exfat")
+
+    base = "base.img"
 
     def start(self, script):
         self.img = os.path.join(WORK, "sd.img")
-        shutil.copy(os.path.join(WORK, "base.img"), self.img)
+        shutil.copy(os.path.join(WORK, self.base), self.img)
         self.port = free_port()
         self.fw = subprocess.Popen([test_fw.EXE, self.img, os.path.join(WORK, "flash.img"), script],
                                    cwd=WORK, env={**os.environ, "FW_UART": str(self.port)},
@@ -91,6 +94,10 @@ class TestUSB(unittest.TestCase):
         for path, self.expect in (("/bit/新程序.bit", bit), ("/笔记.txt", txt), ("/空.txt", b""),
                                   ("/bit/old.bit", OLD), ("/说明.txt", b"keep")):
             self.assertTrue(self.card(path), path)
+
+    def test_put_exfat(self):
+        self.base = "exfat.img"
+        self.test_put()
 
     def test_exists(self):
         new = os.urandom(5000)

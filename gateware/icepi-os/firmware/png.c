@@ -1,48 +1,12 @@
-#include "png.h"
+/* PNG 解码（RFC 2083） */
+#include "decode.h"
 
-#include <stdbool.h>
 #include <string.h>
 
-#include "gfx.h"
 #include "hal.h"
 #include "ui.h"
 
 #define WIDTH_MAX 16384
-
-/* CPU 的每次写都直达 SDRAM，约 28 个周期（2026-12-28 实测），与写几个字节无关。
- * 所以逐字节的循环里状态都放在局部变量里，解压结果凑满 4 字节再写，行缓冲尽量放在片上内存 */
-
-static int (*source)(const uint8_t **data);
-static const uint8_t *in, *in_end; /* 已读到、还没用的一段 */
-static enum png_result result; /* 不是 PNG_OK 时各层尽快返回 */
-
-static void fail(enum png_result r)
-{
-	if (result == PNG_OK)
-		result = r;
-}
-
-/* 保证 in 里至少有一个字节；没有了就返回 false */
-static bool more(void)
-{
-	int n;
-
-	if (in < in_end)
-		return true;
-	n = result == PNG_OK ? source(&in) : 0;
-	if (!n) {
-		fail(PNG_READ);
-		in_end = in;
-		return false;
-	}
-	in_end = in + n;
-	return true;
-}
-
-static uint8_t byte(void)
-{
-	return more() ? *in++ : 0;
-}
 
 static uint32_t word(void)
 {
@@ -52,33 +16,11 @@ static uint32_t word(void)
 	return v;
 }
 
-/* ---------------------------------------------------------------- 像素：累加到屏上对应的点，最后取平均 */
+/* ---------------------------------------------------------------- 像素 */
 
-static uint32_t width, height;
-static int      depth, color, channels, bits; /* bits：每像素位数 */
-static bool     interlaced;
-static uint8_t  palette[256][4];
-
-static int      out_w, out_h, shown; /* shown：已画出的行数 */
-static struct {
-	uint32_t r, g, b; /* 灰度图只用 r */
-} sum[LCD_H][LCD_W];
-
-/* 屏上第 i 列、第 i 行从图像的哪一列、哪一行起；末尾多一项，是图像的宽、高 */
-static uint32_t col[LCD_W + 1], line[LCD_H + 1];
-
-static void draw_rows(int end)
-{
-	for (; shown < end; shown++) {
-		uint16_t *to = &fb[(LCD_H - out_h) / 2 + shown][(LCD_W - out_w) / 2];
-		uint32_t  n  = line[shown + 1] - line[shown];
-
-		for (int x = 0; x < out_w; x++) {
-			uint32_t k = n * (col[x + 1] - col[x]), v = sum[shown][x].r / k;
-			to[x] = color & 2 ? RGB(v, sum[shown][x].g / k, sum[shown][x].b / k) : RGB(v, v, v);
-		}
-	}
-}
+static int     depth, color, channels, bits; /* bits：每像素位数 */
+static bool    interlaced;
+static uint8_t palette[256][4];
 
 /* 第 i 个样本，换算成 8 位；调色板的编号不换算 */
 static int sample(const uint8_t *row, uint32_t i)
@@ -96,9 +38,11 @@ static int sample(const uint8_t *row, uint32_t i)
 /* 一行的 n 个像素，第一个在图像的 (x, y)，横向间隔 step。透明的部分叠在黑底上 */
 static void add_row(const uint8_t *row, uint32_t n, uint32_t x, uint32_t y, int step)
 {
-	int      oy = y * out_h / height;
-	uint32_t i = 0, ox = x * out_w / width;
+	struct sum *to = sum_at(0, y * out_h / height);
+	uint32_t    i = 0, ox = x * out_w / width;
 
+	if (!interlaced)
+		rows_ready(y);
 	while (i < n) { /* 落在屏上同一点的像素先在寄存器里加好 */
 		uint32_t r = 0, g = 0, b = 0, end = i;
 
@@ -131,15 +75,11 @@ static void add_row(const uint8_t *row, uint32_t n, uint32_t x, uint32_t y, int 
 				v[0] = v[0] * a / 255, v[1] = v[1] * a / 255, v[2] = v[2] * a / 255;
 			r += v[0], g += v[1], b += v[2];
 		}
-		sum[oy][ox].r += r;
+		to[ox].v[0] += r;
 		if (color & 2) {
-			sum[oy][ox].g += g;
-			sum[oy][ox].b += b;
+			to[ox].v[1] += g;
+			to[ox].v[2] += b;
 		}
-	}
-	if (!interlaced && oy >= shown + 16) { /* 每 16 行发送一次 */
-		draw_rows(oy);
-		gfx_flush();
 	}
 }
 
@@ -202,7 +142,7 @@ static void end_row(uint32_t at)
 	uint8_t       *t    = row;
 
 	if (type > 4)
-		fail(PNG_BAD);
+		fail(IMAGE_BAD);
 	for (uint32_t k = 0; k < bpp && k < n; k++) { /* 每种颜色一趟，左边、左上的值留在寄存器里 */
 		int a = 0, c = 0;
 #define EACH(guess)                                         \
@@ -223,7 +163,7 @@ static void end_row(uint32_t at)
 	}
 	add_row(row, pass_w, p[0], p[1] + pass_y * p[3], p[2]);
 	if (ui_event() == EV_BACK)
-		fail(PNG_CANCELLED);
+		fail(IMAGE_CANCELLED);
 	row   = above;
 	above = t;
 	if (++pass_y == pass_h) {
@@ -250,14 +190,14 @@ static uint8_t data_byte(void)
 	while (!chunk_left && !extra) {
 		word(); /* 上一块的 CRC。内容在传输中已校验过，不再算 */
 		chunk_left = word();
-		if (word() != 0x49444154 || result != PNG_OK) { /* IDAT */
+		if (word() != 0x49444154 || result != IMAGE_OK) { /* IDAT */
 			chunk_left = 0;
 			extra      = 1;
 		}
 	}
 	if (extra) {
 		if (extra++ > 8)
-			fail(PNG_BAD);
+			fail(IMAGE_BAD);
 		return 0;
 	}
 	chunk_left--;
@@ -281,7 +221,7 @@ static uint32_t take(int n)
 
 static void end_rows(void)
 {
-	while (!finished && out_pos - row_at >= row_len && result == PNG_OK) {
+	while (!finished && out_pos - row_at >= row_len && result == IMAGE_OK) {
 		uint32_t at = row_at;
 		row_at += row_len; /* end_row 可能换下一遍，行长会变 */
 		end_row(at);
@@ -301,7 +241,7 @@ static void build(struct huffman *h, const uint8_t *lengths, int n)
 	for (int len = 1; len < 16; len++) {
 		left = 2 * left - h->count[len];
 		if (left < 0) { /* 码的个数超出可能 */
-			fail(PNG_BAD);
+			fail(IMAGE_BAD);
 			return;
 		}
 		if (len < 15)
@@ -343,7 +283,7 @@ static int symbol(const struct huffman *h)
 	int s = lookup(h, peek(15));
 
 	if (!s)
-		fail(PNG_BAD);
+		fail(IMAGE_BAD);
 	take(s & 15);
 	return s >> 4;
 }
@@ -362,12 +302,12 @@ static bool code(const struct huffman *literal, const struct huffman *distance)
 
 	if (s < 256) {
 		OUT(out_pos++) = s;
-		return result == PNG_OK;
+		return result == IMAGE_OK;
 	}
 	if (s == 256)
 		return false;
 	if ((s -= 257) >= 29) {
-		fail(PNG_BAD);
+		fail(IMAGE_BAD);
 		return false;
 	}
 	len = length_base[s] + take(length_bits[s]);
@@ -375,10 +315,10 @@ static bool code(const struct huffman *literal, const struct huffman *distance)
 	if (d < 30)
 		d = DISTANCE_BASE(d) + take(DISTANCE_BITS(d));
 	else
-		fail(PNG_BAD);
+		fail(IMAGE_BAD);
 	if ((uint32_t)d > out_pos)
-		fail(PNG_BAD);
-	if (result != PNG_OK)
+		fail(IMAGE_BAD);
+	if (result != IMAGE_OK)
 		return false;
 	for (; len--; out_pos++)
 		OUT(out_pos) = OUT(out_pos - d);
@@ -456,8 +396,8 @@ static void inflate(void)
 	bool                  last = false;
 
 	if ((take(8) & 15) != 8 || take(8) & 32) /* zlib 头 */
-		fail(PNG_BAD);
-	while (!last && !finished && result == PNG_OK) {
+		fail(IMAGE_BAD);
+	while (!last && !finished && result == IMAGE_OK) {
 		int n, n_literal = 288, n_distance = 30;
 
 		last = take(1);
@@ -466,8 +406,8 @@ static void inflate(void)
 			take(held % 8);
 			n = take(16);
 			if ((take(16) ^ n) != 0xFFFF)
-				fail(PNG_BAD);
-			while (n-- && result == PNG_OK) {
+				fail(IMAGE_BAD);
+			while (n-- && result == IMAGE_OK) {
 				OUT(out_pos++) = take(8);
 				end_rows();
 			}
@@ -485,7 +425,7 @@ static void inflate(void)
 			for (int i = 0; i < n; i++)
 				lengths[order[i]] = take(3);
 			build(&literal, lengths, 19);
-			for (int i = 0; i < n_literal + n_distance && result == PNG_OK;) {
+			for (int i = 0; i < n_literal + n_distance && result == IMAGE_OK;) {
 				int s = symbol(&literal), repeat = 1, value = s;
 
 				if (s >= 16) {
@@ -493,18 +433,18 @@ static void inflate(void)
 					repeat = s == 16 ? 3 + take(2) : s == 17 ? 3 + take(3) : 11 + take(7);
 				}
 				if (s > 18 || (s == 16 && !i) || i + repeat > n_literal + n_distance) {
-					fail(PNG_BAD);
+					fail(IMAGE_BAD);
 					return;
 				}
 				while (repeat--)
 					lengths[i++] = value;
 			}
 			break;
-		default: fail(PNG_BAD); return;
+		default: fail(IMAGE_BAD); return;
 		}
 		if (n_literal > 288)
-			fail(PNG_BAD);
-		if (result != PNG_OK)
+			fail(IMAGE_BAD);
+		if (result != IMAGE_OK)
 			return;
 		build(&literal, lengths, n_literal);
 		build(&distance, lengths + n_literal, n_distance);
@@ -520,9 +460,9 @@ static void inflate(void)
 
 static bool read_header(void)
 {
-	static const uint8_t n_channels[7] = {1, 0, 3, 1, 2, 0, 4}, magic[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+	static const uint8_t n_channels[7] = {1, 0, 3, 1, 2, 0, 4}, magic[7] = {'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
 
-	for (int i = 0; i < 8; i++)
+	for (int i = 0; i < 7; i++) /* 第一个字节 image_show 已看过 */
 		if (byte() != magic[i])
 			return false;
 	if (word() != 13 || word() != 0x49484452) /* IHDR */
@@ -546,7 +486,7 @@ static bool read_header(void)
 static void read_chunks(void)
 {
 	memset(palette, 0xFF, sizeof(palette));
-	while (result == PNG_OK) {
+	while (result == IMAGE_OK) {
 		uint32_t len = word(), type = word();
 
 		if (type == 0x49444154) { /* IDAT */
@@ -554,8 +494,8 @@ static void read_chunks(void)
 			return;
 		}
 		if (type == 0x49454E44) /* IEND */
-			fail(PNG_BAD);
-		for (uint32_t i = 0; i < len && result == PNG_OK; i++) {
+			fail(IMAGE_BAD);
+		for (uint32_t i = 0; i < len && result == IMAGE_OK; i++) {
 			uint8_t c = byte();
 			if (type == 0x504C5445 && i < 768) /* PLTE */
 				palette[i / 3][i % 3] = c;
@@ -566,46 +506,20 @@ static void read_chunks(void)
 	}
 }
 
-enum png_result png_show(int (*read)(const uint8_t **data))
+void png_decode(void)
 {
-	source = read;
-	result = PNG_OK;
-	in = in_end = NULL;
 	if (!read_header())
-		fail(PNG_BAD);
+		fail(IMAGE_BAD);
 	read_chunks();
-	if (result != PNG_OK)
-		return result;
+	if (result != IMAGE_OK)
+		return;
 
-	out_w = width;
-	out_h = height;
-	if (width * LCD_H > height * LCD_W && width > LCD_W) {
-		out_w = LCD_W;
-		out_h = height * LCD_W / width;
-	} else if (height > LCD_H) {
-		out_h = LCD_H;
-		out_w = width * LCD_H / height;
-	}
-	if (!out_w)
-		out_w = 1;
-	if (!out_h)
-		out_h = 1;
-	for (int i = 0; i <= out_w; i++)
-		col[i] = (i * width + out_w - 1) / out_w;
-	for (int i = 0; i <= out_h; i++)
-		line[i] = (i * height + out_h - 1) / out_h;
-	memset(sum, 0, sizeof(sum));
-	gfx_rect(0, 0, LCD_W, LCD_H, C_BG);
-
-	shown = pass = 0;
-	if (!interlaced)
-		pass = 7;
+	start_image(color & 2 ? COLOR : MONO, 1);
+	pass     = interlaced ? 0 : 7;
 	finished = false;
 	start_pass();
 	out_pos = row_at = hold = held = extra = 0;
 	inflate();
 	if (!finished)
-		fail(PNG_BAD);
-	draw_rows(out_h);
-	return result;
+		fail(IMAGE_BAD);
 }

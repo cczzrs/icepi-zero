@@ -6,6 +6,7 @@
  * FW_NET=目录：局域网里的共享主机，第一级是 IP，下面是共享名；名为 denied 的共享要密码。FW_TIME：@time 的应答。
  * FW_ESP_ID=vid:pid 换成别的 USB 设备；FW_ESP_ERRORS=N 每 N 次传输出一次错。
  * FW_USB1=full 或 low：1 号口上另有一个全速或低速设备。脚本里的 U 插上或拔掉它。
+ * FW_DISK=文件：1 号口上是移动硬盘，见 disk_model.c。
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,6 +19,11 @@
 #include "hal.h"
 
 #define SIZE (1 << 20)
+
+extern bool disk_model_open(void);
+extern void disk_model_reset(void);
+extern int  disk_model_xfer(int pid, int addr, int ep, const uint8_t *out, int len, uint8_t *reply);
+static bool disk;
 
 static uint8_t flash[SIZE];
 static bool    present, configured, sof, rom, agent, want_rom, toggle_in, toggle_out, corrupt;
@@ -74,6 +80,8 @@ static int other_xfer(int pid_, int addr, const uint8_t *packet, uint8_t *reply)
 		other_toggle          = true;
 		if (p[0] == 0x80 && p[3] == 1)
 			memcpy(other_data, dev, other_len = 18);
+		else if (p[0] == 0x80 && p[3] == 2) /* 一个接口，不是存储类 */
+			memcpy(other_data, (uint8_t[]){9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 3, 0, 0, 0}, other_len = 18);
 		else if (p[0] == 0x80 && p[3] == 3)
 			other_len = string_descriptor(other_data, "Desk Lamp  ");
 		else if (p[0] == 0 && p[1] == 5)
@@ -100,6 +108,8 @@ void esp_model_open(void)
 	FILE *f = getenv("FW_ESP") ? fopen(getenv("FW_ESP"), "rb") : NULL;
 
 	other_line = !other ? 0 : *other == 'f' ? 1 : 2;
+	if ((disk = disk_model_open()))
+		other_line = 1;
 	if (!f)
 		return;
 	present = true;
@@ -519,8 +529,10 @@ void hal_usb_ctrl(int which, bool s, bool reset)
 {
 	port = which;
 	sof  = s;
-	if (reset && port == 0)
+	if (reset && port == 0) {
 		other_address = other_next = 0;
+		disk_model_reset();
+	}
 	if (reset && port == 1) {
 		address = next_address = 0;
 		configured             = false;
@@ -542,6 +554,8 @@ int hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68]
 		fail("令牌包 CRC 不对");
 	if (n && (n > 67 || len < 0 || crc16(packet + 1, len) != (packet[n - 2] | packet[n - 1] << 8)))
 		fail("数据包不对");
+	if (port == 0 && disk)
+		return other_line && sof ? disk_model_xfer(pid_, v & 0x7F, ep, packet, len, reply) : 0;
 	if (port == 0)
 		return other_xfer(pid_, v & 0x7F, packet, reply);
 	if (!present || !sof || (int)(v & 0x7F) != address)

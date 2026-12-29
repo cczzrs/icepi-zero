@@ -19,17 +19,17 @@
 #define FF_SFN_BUF         12
 #define FF_STRF_ENCODE     3
 #define FF_FS_RPATH        0
-#define FF_VOLUMES         1
+#define FF_VOLUMES         2  /* 0 是 SD 卡，1 是 USB 盘 */
 #define FF_STR_VOLUME_ID   0
 #define FF_VOLUME_STRS     "RAM","NAND","CF","SD","SD2","USB","USB2","USB3"
 #define FF_MULTI_PARTITION 0
 #define FF_MIN_SS          512
 #define FF_MAX_SS          512
-#define FF_LBA64           0
+#define FF_LBA64           1  /* 认 GPT 分区表要用 */
 #define FF_MIN_GPT         0x100000000
 #define FF_USE_TRIM        0
 #define FF_FS_TINY         0
-#define FF_FS_EXFAT        0  /* 只支持 FAT12/16/32 */
+#define FF_FS_EXFAT        1
 #define FF_FS_NORTC        0  /* 时间见 clock.c */
 #define FF_FS_NOFSINFO     0
 #define FF_FS_LOCK         0

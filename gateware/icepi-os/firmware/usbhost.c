@@ -13,6 +13,7 @@ enum { SETUP = 0x2D, OUT = 0xE1, IN = 0x69, DATA0 = 0xC3, DATA1 = 0x4B, ACK = 0x
 static int     port;
 static uint8_t address, ep0_packet;
 static bool    in_toggle, out_toggle; /* 端点 1 下一个数据包是 DATA1 */
+static int     disk = -1;             /* 正在用的 USB 盘在哪个口，没有时为 -1 */
 
 static void delay(uint32_t ms)
 {
@@ -126,6 +127,7 @@ static int control(uint8_t type, uint8_t request, uint16_t value, uint16_t index
 /* 复位 port 口上的设备并设好地址。返回 VID << 16 | PID，失败返回 0；d 是设备描述符 */
 static uint32_t start(uint8_t d[18])
 {
+	disk = -1;
 	hal_usb_ctrl(port, false, true);
 	delay(20);
 	hal_usb_ctrl(port, true, false);
@@ -234,4 +236,131 @@ bool usb_write(const void *data, int n, uint32_t timeout_ms)
 bool usb_lines(bool dtr, bool rts)
 {
 	return control(0x21, 0x22, dtr | rts << 1, 0, NULL, 0) == 0;
+}
+
+/* ---------------------------------------------------------------- USB 盘：Bulk-Only 传输，里面是 SCSI 命令。只读 */
+
+static struct {
+	int      in, out;               /* 端点 */
+	bool     in_toggle, out_toggle; /* 下一个数据包是 DATA1 */
+	uint32_t tag;
+} bulk;
+
+static bool bulk_read(uint8_t *buf, uint32_t len)
+{
+	uint32_t t0 = hal_ms();
+
+	while (len) {
+		uint8_t packet[64];
+		int     n = receive(bulk.in, &bulk.in_toggle, packet);
+
+		if (n == NO_DATA && hal_ms() - t0 < 5000)
+			continue;
+		if (n <= 0 || n > (int)len)
+			return false;
+		memcpy(buf, packet, n);
+		buf += n;
+		len -= n;
+		t0 = hal_ms();
+	}
+	return true;
+}
+
+/* 发一条命令，收 len 字节。传输出错或命令失败都返回 false */
+static bool scsi(const uint8_t *cdb, int cdb_len, uint8_t *buf, uint32_t len)
+{
+	uint8_t cbw[31] = {'U', 'S', 'B', 'C', [12] = 0x80, [14] = cdb_len}, csw[13];
+
+	bulk.tag++;
+	memcpy(cbw + 4, &bulk.tag, 4);
+	memcpy(cbw + 8, &len, 4);
+	memcpy(cbw + 15, cdb, cdb_len);
+	if (!send(OUT, bulk.out, bulk.out_toggle, cbw, 31, 5000))
+		return false;
+	bulk.out_toggle = !bulk.out_toggle;
+	return bulk_read(buf, len) && bulk_read(csw, 13) && !memcmp(csw, "USBS", 4) && !memcmp(csw + 4, cbw + 4, 4) &&
+	       !csw[12];
+}
+
+/* 复位 port 口上的设备；是 USB 盘就启用它 */
+static bool disk_start(uint8_t d[18])
+{
+	uint8_t  c[256];
+	uint32_t id    = hal_usb_line(port) == 1 ? start(d) : 0;
+	int      n;
+	bool     found = false;
+
+	if (!id || id == USB_ESP32S3 || control(0x80, 6, 0x200, 0, c, 9) != 9)
+		return false;
+	n = c[2] | c[3] << 8;
+	n = control(0x80, 6, 0x200, 0, c, n < (int)sizeof(c) ? n : (int)sizeof(c));
+	bulk.in = bulk.out = 0;
+	for (int i = 0; i + 7 <= n && c[i] >= 2; i += c[i]) {
+		if (c[i + 1] == 4) /* 接口：默认设置，存储类，SCSI 命令，Bulk-Only */
+			found = i + 9 <= n && !c[i + 3] && c[i + 5] == 8 && c[i + 6] == 6 && c[i + 7] == 0x50;
+		else if (c[i + 1] == 5 && found && (c[i + 3] & 3) == 2)
+			*(c[i + 2] & 0x80 ? &bulk.in : &bulk.out) = c[i + 2] & 15;
+	}
+	if (!bulk.in || !bulk.out || control(0, 9, c[5], 0, NULL, 0) < 0)
+		return false;
+	bulk.in_toggle = bulk.out_toggle = false;
+	return true;
+}
+
+/* 等盘准备好 */
+static bool disk_ready(void)
+{
+	uint32_t t0 = hal_ms();
+	uint8_t  sense[18];
+
+	while (!scsi((uint8_t[6]){0x00}, 6, NULL, 0)) {
+		if (!scsi((uint8_t[6]){0x03, 0, 0, 0, 18}, 6, sense, 18) || sense[12] == 0x3A || /* 没有介质 */
+		    hal_ms() - t0 >= 5000)
+			return false;
+		delay(100);
+	}
+	return true;
+}
+
+bool usb_disk_open(char *name, int size, uint32_t *sectors)
+{
+	uint8_t d[18], cap[8];
+
+	*sectors = 0;
+	for (port = 0; port < 2; port++) {
+		if (!disk_start(d)) {
+			usb_close();
+			continue;
+		}
+		get_string(d[15], name, size);
+		if (disk_ready() && scsi((uint8_t[10]){0x25}, 10, cap, 8) && !cap[4] && !cap[5] && cap[6] == 2 && !cap[7]) {
+			*sectors = (uint32_t)cap[0] << 24 | cap[1] << 16 | cap[2] << 8 | cap[3]; /* 最后一个扇区的编号 */
+			*sectors += *sectors != 0xFFFFFFFF; /* 超过 2 TB 的只用前面 */
+			disk = port;
+		}
+		return true;
+	}
+	return false;
+}
+
+static bool disk_read(uint8_t *buf, uint32_t sector, uint32_t count)
+{
+	return scsi((uint8_t[10]){0x28, 0, sector >> 24, sector >> 16, sector >> 8, sector, 0, count >> 8, count}, 10, buf,
+	            count * 512);
+}
+
+bool usb_disk_read(uint8_t *buf, uint32_t sector, uint32_t count)
+{
+	uint8_t d[18];
+	int     which = disk;
+
+	if (which < 0)
+		return false;
+	if (disk_read(buf, sector, count))
+		return true;
+	port = which; /* 出错时复位，再试一次 */
+	if (!disk_start(d) || !disk_ready() || !disk_read(buf, sector, count))
+		return false;
+	disk = which;
+	return true;
 }

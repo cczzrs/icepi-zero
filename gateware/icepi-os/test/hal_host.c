@@ -1,7 +1,8 @@
 /* 电脑端硬件实现：SD 卡是镜像文件，Flash 是内存，操作来自脚本。
  *
  * 用法：fw <SD 镜像> <Flash 镜像> <脚本>      运行固件，镜像会被改写
- *       fw --mkfs <SD 镜像> -                 建 FAT32 镜像，文件清单来自标准输入
+ *       fw --mkfs <SD 镜像> -                 建 64 MB 的 FAT32 镜像，文件清单来自标准输入
+ *       fw --mkfs-exfat <镜像> -              建 128 MB 的 exFAT 镜像，分区表是 GPT
  *
  * 脚本是空格分隔的操作：
  *   n p o b    旋钮下一格、上一格、按下、K0
@@ -120,6 +121,11 @@ uint8_t *hal_fast(void)
 	return ram;
 }
 uint32_t hal_ram_used(void) { return 3000000; }
+void *hal_spare(uint32_t *size)
+{
+	static uint8_t ram[28 << 20];
+	return *size = sizeof(ram), ram;
+}
 void hal_lcd_init(void) {}
 void hal_lcd_mode(bool rotate, bool invert) { printf("MODE %d %d\n", rotate, invert); }
 void hal_backlight(int percent) { printf("BACKLIGHT %d\n", percent); }
@@ -380,13 +386,14 @@ int main(int argc, char **argv)
 {
 	if (argc != 4)
 		return 2;
-	if (!strcmp(argv[1], "--mkfs")) {
+	if (!strncmp(argv[1], "--mkfs", 6)) {
+		bool            exfat = argv[1][6];
 		static BYTE    work[4096];
 		static FATFS   fs;
-		const MKFS_PARM opt = {FM_FAT32, 0, 0, 0, 0};
+		const MKFS_PARM opt = {exfat ? FM_EXFAT : FM_FAT32, 0, 0, 0, 0};
 
 		sd       = fopen(argv[2], "w+b");
-		sd_count = 64 * 2048; /* 64 MB */
+		sd_count = (exfat ? 128 : 64) * 2048;
 		ftruncate(fileno(sd), (off_t)sd_count * 512);
 		FfDiskOps = &mk_ops;
 		must(f_mkfs("", &opt, work, sizeof(work)), "mkfs");

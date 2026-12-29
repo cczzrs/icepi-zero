@@ -1,4 +1,4 @@
-/* 文件管理：先选地址（Icepi Zero、ESP32-S3、局域网里的共享主机），再选存储位置，然后是内容 */
+/* 文件管理：先选地址（Icepi Zero、ESP32-S3、USB 盘、局域网里的共享主机），再选存储位置，然后是内容 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,8 +8,8 @@
 #include "esp32.h"
 #include "fs.h"
 #include "hal.h"
+#include "image.h"
 #include "lang.h"
-#include "png.h"
 #include "resources.h"
 #include "settings.h"
 #include "ui.h"
@@ -84,7 +84,10 @@ static void view_info(const char *place, const struct entry *e)
 	ui_text(T("属性"), text);
 }
 
-/* ---------------------------------------------------------------- 读文件：SD 卡上的，或者网络主机上的 */
+/* ---------------------------------------------------------------- 读文件：SD 卡、USB 盘上的，或者网络主机上的 */
+
+/* 文件由 ip 和 path 指出：ip 为 NULL 时是 SD 卡，path 以 USB_ROOT 开头则是 USB 盘；否则是网络主机，path 里先是共享名 */
+#define ON_USB(path) (*(path) != '/')
 
 static struct {
 	bool     net;
@@ -96,7 +99,14 @@ static struct {
 #define NET_ERROR(line) (!strcmp(line, "err denied") ? T("打不开：要用户名和密码。\n现在只能打开不用密码的共享。") \
                                                      : T("打不开。请检查网络和共享设置。"))
 
-/* ip 为 NULL 时是 SD 卡。只读前 limit 字节。成功返回 NULL，否则返回原因 */
+static const char *read_error(const char *ip, const char *path)
+{
+	return ip             ? T("打不开。请检查网络和共享设置。")
+	       : ON_USB(path) ? T("读取失败。请检查 USB 盘。")
+	                      : T("读取失败。请检查 SD 卡。");
+}
+
+/* 只读前 limit 字节。成功返回 NULL，否则返回原因 */
 static const char *src_open(const char *ip, const char *path, uint32_t limit)
 {
 	static char hex[2 * PATH_MAX_LEN];
@@ -107,7 +117,7 @@ static const char *src_open(const char *ip, const char *path, uint32_t limit)
 	src.left = 0;
 	if (!ip) {
 		if (f_open(&src.file, path, FA_READ) != FR_OK)
-			return T("读取失败。请检查 SD 卡。");
+			return read_error(ip, path);
 		src.left = f_size(&src.file) < limit ? f_size(&src.file) : limit;
 		return NULL;
 	}
@@ -149,11 +159,6 @@ static void src_close(void)
 		agent_abort();
 }
 
-static const char *read_error(void)
-{
-	return src.net ? T("打不开。请检查网络和共享设置。") : T("读取失败。请检查 SD 卡。");
-}
-
 static void view_text(const char *ip, const char *path, const struct entry *e)
 {
 	static char text[TEXT_MAX + 256];
@@ -168,7 +173,7 @@ static void view_text(const char *ip, const char *path, const struct entry *e)
 			n += k;
 		}
 		if (src.left)
-			error = read_error();
+			error = read_error(ip, path);
 		src_close();
 	}
 	strcpy(text + n, e->size > TEXT_MAX ? T("\n（文件过长，只显示前 64 KB）") : "");
@@ -181,21 +186,21 @@ static void view_text(const char *ip, const char *path, const struct entry *e)
 /* 整屏显示，按任意键返回 */
 static void view_image(const char *ip, const char *path, const struct entry *e)
 {
-	const char     *error;
-	enum png_result r = PNG_OK;
+	const char       *error;
+	enum image_result r = IMAGE_OK;
 
 	ui_message(e->name, T("正在读取…"));
 	if (!(error = src_open(ip, path, 0xFFFFFFFF))) {
-		r = png_show(src_read);
-		if (r == PNG_READ && src.left)
-			error = read_error();
-		else if (r == PNG_READ || r == PNG_BAD)
-			error = T("打不开：不是 PNG 图像，或文件已损坏。");
+		r = image_show(src_read);
+		if (r == IMAGE_READ && src.left)
+			error = read_error(ip, path);
+		else if (r == IMAGE_READ || r == IMAGE_BAD)
+			error = T("打不开：图像格式不支持，或文件已损坏。");
 		src_close();
 	}
 	if (error)
 		ui_text(e->name, error);
-	else if (r == PNG_OK)
+	else if (r == IMAGE_OK)
 		for (int ev = 0; ev != EV_OK && ev != EV_BACK;)
 			ev = ui_wait();
 }
@@ -223,19 +228,20 @@ static void action_item(int i, char *left, char *right)
 	strcpy(left, T(name[actions[i]]));
 }
 
-/* ip 为 NULL 时是 SD 卡；网络主机上的文件只能看。place 是给人看的完整路径 */
+/* 只有 SD 卡上的文件能运行、烧录和删除，其他的只能看。place 是给人看的完整路径 */
 static void file_menu(const char *ip, const char *path, const char *place, const struct entry *e)
 {
 	struct ui_pos pos = {0, 0};
+	bool          card = !ip && !ON_USB(path);
 	int           i, n = 0;
 
-	if (!ip && has_ext(e->name, ".bit"))
+	if (card && has_ext(e->name, ".bit"))
 		actions[n++] = RUN;
-	if (!ip && has_ext(e->name, ".bin"))
+	if (card && has_ext(e->name, ".bin"))
 		actions[n++] = BURN;
-	actions[n++] = has_ext(e->name, ".png") ? IMAGE : TEXT;
+	actions[n++] = has_ext(e->name, ".png") || has_ext(e->name, ".jpg") || has_ext(e->name, ".jpeg") ? IMAGE : TEXT;
 	actions[n++] = INFO;
-	if (!ip)
+	if (card)
 		actions[n++] = DELETE;
 	i = ui_list(e->name, T("按下：执行　K0：返回"), n, action_item, &pos, 0);
 	if (i < 0)
@@ -287,24 +293,53 @@ static bool read_hosts(void)
 	return ok;
 }
 
-/* 每秒一次：查 ESP32-S3 还在不在，更新主机列表 */
+/* 两个 USB 口的电平：变了说明插拔过 */
+static int plugged(void)
+{
+	return hal_usb_line(0) | hal_usb_line(1) << 2;
+}
+
+static int      disk; /* USB 盘：-1 没有，0 有但打不开，1 能打开 */
+static char     disk_name[64];
+static uint32_t disk_sectors; /* 读不了时为 0 */
+
+static void open_disk(void)
+{
+	char name[60];
+
+	disk = fs_mount_usb(name, sizeof(name), &disk_sectors);
+	if (disk < 0)
+		return;
+	if (!*name)
+		strcpy(name, T("USB 设备"));
+	snprintf(disk_name, sizeof(disk_name), "%s%s", strncmp(name, "USB", 3) ? "USB " : "", name);
+}
+
+/* 每秒一次：查 USB 盘和 ESP32-S3 还在不在，更新主机列表 */
 static void scan(bool first)
 {
 	static int last, tries;
-	int        lines = hal_usb_line(0) | hal_usb_line(1) << 2;
+	int        lines = plugged(), devices = (hal_usb_line(0) == 1) + (hal_usb_line(1) == 1);
+	bool       settled;
 
-	if (first || lines != last) /* 刚进来，或插拔过 */
+	if (first || lines != last) { /* 刚进来，或插拔过 */
 		version = tries = esp = 0;
+		disk = -1;
+	}
 	last = lines;
-	if (version >= AGENT_FILES && read_hosts())
+	/* 刚插上的设备可能还没准备好，没认出来的多试几次 */
+	settled = version >= AGENT_FILES && (tries == 3 || devices == esp + (disk >= 0));
+	if (settled && read_hosts())
 		return;
-	if (version >= AGENT_FILES) /* 复位过，重新连接 */
+	if (settled) /* 复位过，重新连接 */
 		tries = 0;
 	n_hosts = 0;
 	if (tries == 3)
 		return;
 	tries++;
-	esp     = usb_open() == USB_ESP32S3;
+	if (disk < 0)
+		open_disk();
+	esp     = usb_open() == USB_ESP32S3; /* 每次只能用一个 USB 设备，所以放在最后 */
 	version = esp ? agent_version(300) : 0;
 	if (version >= AGENT_FILES)
 		read_hosts();
@@ -349,16 +384,18 @@ static int read_remote(const char *title, const char *command, bool sort, bool *
 
 /* ---------------------------------------------------------------- 浏览目录 */
 
-/* ip 为 NULL 时是 SD 卡，否则是网络主机，它的第一级是共享名。place 是标题里的名字 */
-static void browse(const char *ip, const char *place)
+/* 网络主机的 ip 不为 NULL，它的第一级是共享名；usb 是 USB 盘，已挂载；其余是 SD 卡。place 是标题里的名字 */
+static void browse(const char *ip, bool usb, const char *place)
 {
-	static char path[PATH_MAX_LEN], name[FF_LFN_BUF + 1], title[PATH_MAX_LEN + 64], command[2 * PATH_MAX_LEN + 32];
+	static char  full[PATH_MAX_LEN + 2] = USB_ROOT; /* USB 盘用全部，其余用 path */
+	char *const  path = full + 2, *const file = usb ? full : path;
+	static char  name[FF_LFN_BUF + 1], title[PATH_MAX_LEN + 64], command[2 * PATH_MAX_LEN + 32];
 	/* 进入下级目录时记下各级的位置，返回时光标回到屏上原处 */
 	static struct ui_pos levels[32];
 	int                  depth = 0;
 	struct ui_pos        pos   = {0, 0};
 
-	if (!ip && !fs_mount())
+	if (!ip && !usb && !fs_mount())
 		return;
 	strcpy(path, "/");
 	name[0] = 0;
@@ -374,7 +411,11 @@ static void browse(const char *ip, const char *place)
 			n = read_remote(place, command, true, &truncated);
 			if (n == -2)
 				return;
-		} else if ((n = dir_read(path, NULL, &truncated)) < 0) { /* 卡被拔出等：重新挂载，回到根目录 */
+		} else if ((n = dir_read(file, NULL, &truncated)) < 0) { /* 卡被拔出等：重新挂载，回到根目录 */
+			if (usb) {
+				ui_text(place, read_error(ip, file));
+				return;
+			}
 			if (!fs_mount())
 				return;
 			strcpy(path, "/");
@@ -412,7 +453,7 @@ static void browse(const char *ip, const char *place)
 			continue;
 		}
 		snprintf(title, sizeof(title), "%s%s", place, path);
-		file_menu(ip, path, title, dir_list[i]);
+		file_menu(ip, file, title, dir_list[i]);
 		path[len] = 0;
 	}
 }
@@ -494,10 +535,21 @@ static void board(void)
 		else if (i == 1)
 			show_sdram();
 		else if (i == 2)
-			browse(NULL, SD_NAME);
+			browse(NULL, false, SD_NAME);
 		else
 			return;
 	}
+}
+
+static void usb_disk(void)
+{
+	ui_message(disk_name, T("正在读取…"));
+	open_disk();
+	if (disk > 0)
+		browse(NULL, true, disk_name);
+	else
+		ui_text(disk_name, disk < 0 || !disk_sectors ? T("读取失败。请检查 USB 盘。")
+		                                             : T("打不开：没有 FAT32 或 exFAT 分区。"));
 }
 
 static void esp_item(int i, char *left, char *right)
@@ -520,18 +572,44 @@ static void esp_board(void)
 			show("ESP32-S3/Flash", n);
 }
 
+/* 第一级的各行：Icepi Zero、ESP32-S3、USB 盘、各主机；没接的不列 */
+enum { BOARD, ESP, DISK, HOST };
+
+static int address(int i, int *host)
+{
+	if (i == 0)
+		return BOARD;
+	if (esp && i == 1)
+		return ESP;
+	if (disk >= 0 && i == 1 + esp)
+		return DISK;
+	*host = i - 1 - esp - (disk >= 0);
+	return HOST;
+}
+
 static void address_item(int i, char *left, char *right)
 {
-	if (i == 0) {
-		strcpy(left, "Icepi Zero");
-	} else if (i == 1) {
+	int host;
+
+	switch (address(i, &host)) {
+	case BOARD: strcpy(left, "Icepi Zero"); break;
+	case ESP:
 		strcpy(left, "ESP32-S3");
 		strcpy(right, version < AGENT_FILES ? T("要更新配套程序") : *esp_ip ? esp_ip : T("Wi-Fi 未连接"));
-	} else {
-		strcpy(left, hosts[i - 2].name);
-		strcpy(right, hosts[i - 2].ip);
-		shorten(left, LCD_W - 30 - gfx_text_width(right));
+		break;
+	case DISK:
+		strcpy(left, disk_name);
+		if (disk_sectors)
+			size_text(right, (uint64_t)disk_sectors * 512);
+		else
+			strcpy(right, T("无卡或不可读"));
+		break;
+	case HOST:
+		strcpy(left, hosts[host].name);
+		strcpy(right, hosts[host].ip);
+		break;
 	}
+	shorten(left, LCD_W - 30 - gfx_text_width(right));
 }
 
 void app_files(void)
@@ -542,20 +620,31 @@ void app_files(void)
 	ui_message(T("文件管理"), T("正在连接…"));
 	scan(true);
 	for (;;) {
-		int i = ui_list(T("文件管理"), T("按下：打开　K0：返回"), 1 + esp + n_hosts, address_item, &pos, 1000);
+		int  host, i = ui_list(T("文件管理"), T("按下：打开　K0：返回"), 1 + esp + (disk >= 0) + n_hosts, address_item,
+		                       &pos, 1000);
+		bool again = false;
 
-		if (i == 0) {
-			board();
-		} else if (i == 1) {
-			esp_board();
-		} else if (i > 1) {
-			strcpy(ip, hosts[i - 2].ip); /* 列表会更新 */
-			strcpy(name, hosts[i - 2].name);
-			browse(ip, name);
-		} else if (i != UI_REFRESH) {
+		if (i == UI_REFRESH) {
+			scan(false);
+			continue;
+		}
+		if (i < 0) {
 			usb_close();
 			return;
 		}
-		scan(false);
+		switch (address(i, &host)) {
+		case BOARD: board(); break;
+		case ESP: esp_board(); break;
+		case DISK:
+			usb_disk();
+			again = true; /* 要重新连接 ESP32-S3 */
+			break;
+		case HOST:
+			strcpy(ip, hosts[host].ip); /* 列表会更新 */
+			strcpy(name, hosts[host].name);
+			browse(ip, false, name);
+			break;
+		}
+		scan(again);
 	}
 }

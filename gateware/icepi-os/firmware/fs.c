@@ -6,29 +6,35 @@
 #include "hal.h"
 #include "lang.h"
 #include "ui.h"
+#include "usbhost.h"
 
 /* ---------------------------------------------------------------- FatFs 底层接口 */
 
-static DSTATUS status = STA_NOINIT;
+enum { SD, USB }; /* 与 USB_ROOT 里的编号一致 */
+static DSTATUS status[2] = {STA_NOINIT, STA_NOINIT};
 
 static DSTATUS disk_init(BYTE drv)
 {
-	status = hal_sd_init() ? 0 : STA_NOINIT;
-	return status;
+	status[drv] = drv == USB ? STA_PROTECT : hal_sd_init() ? 0 : STA_NOINIT; /* USB 盘已由 fs_mount_usb 打开 */
+	return status[drv];
 }
 
 static DSTATUS disk_stat(BYTE drv)
 {
-	return status;
+	return status[drv];
 }
 
 static DRESULT disk_rd(BYTE drv, BYTE *buf, LBA_t sector, UINT count)
 {
-	return hal_sd_read(buf, sector, count) ? RES_OK : RES_ERROR;
+	if (sector + count > 0xFFFFFFFF)
+		return RES_PARERR;
+	return (drv == USB ? usb_disk_read : hal_sd_read)(buf, sector, count) ? RES_OK : RES_ERROR;
 }
 
 static DRESULT disk_wr(BYTE drv, const BYTE *buf, LBA_t sector, UINT count)
 {
+	if (drv == USB)
+		return RES_WRPRT;
 	return hal_sd_write(buf, sector, count) ? RES_OK : RES_ERROR;
 }
 
@@ -41,18 +47,25 @@ static DISKOPS ops = {disk_init, disk_stat, disk_rd, disk_wr, disk_ctl};
 
 /* ---------------------------------------------------------------- 挂载 */
 
-static FRESULT mount(void)
+static FRESULT mount(int drv)
 {
-	static FATFS fs;
+	static FATFS fs[2];
 
-	FfDiskOps = &ops;
-	status    = STA_NOINIT; /* 可能换过卡，每次都重新初始化 */
-	return f_mount(&fs, "", 1);
+	FfDiskOps   = &ops;
+	status[drv] = STA_NOINIT; /* 可能换过卡，每次都重新初始化 */
+	return f_mount(&fs[drv], drv == USB ? USB_ROOT : "", 1);
+}
+
+int fs_mount_usb(char *name, int size, uint32_t *sectors)
+{
+	if (!usb_disk_open(name, size, sectors))
+		return -1;
+	return *sectors && mount(USB) == FR_OK;
 }
 
 bool fs_try_mount(void)
 {
-	return mount() == FR_OK;
+	return mount(SD) == FR_OK;
 }
 
 bool fs_mount(void)
@@ -64,12 +77,12 @@ bool fs_mount(void)
 		gfx_text(20, 100, LCD_W - 40, T("正在读取 SD 卡…"), C_TEXT, 1);
 		gfx_flush();
 
-		r = mount();
+		r = mount(SD);
 		if (r == FR_OK)
 			return true;
 		if (!ui_confirm(T("SD 卡"), r == FR_NOT_READY ? T("没有检测到 SD 卡。\n插好卡后选“确定”重试。")
 		                       : r == FR_NO_FILESYSTEM
-		                           ? T("卡上没有 FAT32 分区。\n64 GB 以上的卡出厂多为 exFAT，请在电脑上格式化为 FAT32。\n选“确定”重试。")
+		                           ? T("卡上没有 FAT32 或 exFAT 分区。\n请在电脑上格式化。\n选“确定”重试。")
 		                           : T("读卡出错。\n选“确定”重试。")))
 			return false;
 	}
