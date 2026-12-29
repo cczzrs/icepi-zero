@@ -115,7 +115,7 @@ class TestUSB(unittest.TestCase):
         self.assertEqual(self.tool(self.file("x.bit", b"12345"))[0], 0)
         s = self.finish()
         self.assertNotIn("x.bit", s["before"])
-        self.assertIn("Icepi Zero", s["after"])
+        self.assertIn("ICEPi OS", s["after"])
         self.assertIn("x.bit", s["list"])
 
     def test_no_card(self):
@@ -178,7 +178,7 @@ class TestUSB(unittest.TestCase):
         s.write(b"x" * 1000)
         s.close()
         r = self.finish()
-        self.assertIn("Icepi Zero", r["menu"])
+        self.assertIn("ICEPi OS", r["menu"])
         self.assertNotIn(".part", r["list"])
         self.expect = OLD
         self.assertTrue(self.card("/bit/old.bit"))

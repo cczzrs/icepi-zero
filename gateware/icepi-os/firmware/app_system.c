@@ -137,6 +137,7 @@ static const char *sync(char version[16], int *count)
 		return T("校验不一致。");
 	memcpy(manifest, chunk, size);
 	manifest[size] = 0;
+	/* 清单格式不随显示的名字改：已发布的版本靠它更新 */
 	if (sscanf(manifest, "icepi-os %15s", version) != 1)
 		return T("校验不一致。");
 
@@ -186,7 +187,7 @@ static void sync_page(void)
 	ui_text(TITLE, error ? error : text);
 }
 
-/* ---------------------------------------------------------------- 更新 Icepi Zero */
+/* ---------------------------------------------------------------- 更新 ICEPi OS */
 
 struct image {
 	char     magic[8];
@@ -202,7 +203,7 @@ static bool check_image(struct image *im)
 	uint32_t      size;
 	UINT          n;
 
-	ui_message(T("更新 Icepi Zero"), T("正在校验…"));
+	ui_message(T("更新 ICEPi OS"), T("正在校验…"));
 	size = f_size(&file);
 	if (f_read(&file, im, sizeof(*im), &n) != FR_OK || n != sizeof(*im) || memcmp(im->magic, "ICEPIIMG", 8) ||
 	    im->bit_len > APP_SIZE - PAD || im->fw_len > SYSTEM_SIZE - FIRMWARE_ADDR ||
@@ -226,7 +227,7 @@ static bool write_flash(uint32_t addr, uint32_t pad, uint32_t pos, uint32_t len,
 		uint32_t skip = off ? 0 : pad, n = pad + len - off < CHUNK ? pad + len - off : CHUNK;
 		UINT     got;
 
-		ui_progress(T("更新 Icepi Zero"), T("1/2 写入"), *done, total);
+		ui_progress(T("更新 ICEPi OS"), T("1/2 写入"), *done, total);
 		memset(chunk, 0xFF, skip);
 		if (f_lseek(&file, pos + off + skip - pad) != FR_OK || f_read(&file, chunk + skip, n - skip, &got) != FR_OK ||
 		    got != n - skip)
@@ -251,7 +252,7 @@ static bool install(const struct image *im)
 	    !write_flash(FIRMWARE_ADDR, 0, fw, im->fw_len, &done, total) ||
 	    !write_flash(SYSTEM_ADDR, 0, bit, im->bit_len, &done, total))
 		return false;
-	ui_progress(T("更新 Icepi Zero"), T("2/2 校验"), total, total);
+	ui_progress(T("更新 ICEPi OS"), T("2/2 校验"), total, total);
 	sha256_init(&sha);
 	sha256_add(&sha, hal_flash(SYSTEM_ADDR), im->bit_len);
 	sha256_add(&sha, hal_flash(FIRMWARE_ADDR), im->fw_len);
@@ -271,11 +272,11 @@ static void update_board(const char *path)
 	}
 	if (!check_image(&im)) {
 		f_close(&file);
-		ui_text(TITLE, T("不是 Icepi Zero 的系统镜像，或文件已损坏。"));
+		ui_text(TITLE, T("不是 ICEPi OS 的系统镜像，或文件已损坏。"));
 		return;
 	}
 	snprintf(text, sizeof(text), T("把系统从 %s 版换成 %s 版。\n写入时不能断电，否则会无法启动，要用电脑重新写入。"), RES_VERSION, im.version);
-	if (!ui_confirm(T("更新 Icepi Zero"), text)) {
+	if (!ui_confirm(T("更新 ICEPi OS"), text)) {
 		f_close(&file);
 		return;
 	}
@@ -283,12 +284,12 @@ static void update_board(const char *path)
 	f_close(&file);
 	hal_log("[ota] board %s -> %s: %s\n", RES_VERSION, im.version, ok ? "ok" : "failed");
 	if (!ok) {
-		ui_text(T("更新 Icepi Zero"), T("更新没有完成，先不要断电。\n请检查 SD 卡，再更新一次。"));
+		ui_text(T("更新 ICEPi OS"), T("更新没有完成，先不要断电。\n请检查 SD 卡，再更新一次。"));
 		return;
 	}
-	ui_message(T("更新 Icepi Zero"), T("正在重启…"));
+	ui_message(T("更新 ICEPi OS"), T("正在重启…"));
 	hal_reboot();
-	ui_text(T("更新 Icepi Zero"), T("新系统已写好，但没有重启。\n请断电再上电。"));
+	ui_text(T("更新 ICEPi OS"), T("新系统已写好，但没有重启。\n请断电再上电。"));
 }
 
 /* ---------------------------------------------------------------- 列表 */

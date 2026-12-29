@@ -21,7 +21,7 @@ static int  led;
 static void board_item(int i, char *left, char *right)
 {
 	static const char *const name[] = {
-		"当前版本", "处理器",   "主频",   "SDRAM",  "Flash",    "SD 卡容量",            "SD 卡剩余",
+		OS_NAME, "处理器",   "主频",   "SDRAM",  "Flash",    "SD 卡容量",            "SD 卡剩余",
 		"逻辑单元", "触发器", "块 RAM", "运行时间", "LED 测试（按下切换）",
 	};
 	uint32_t s = hal_ms() / 1000;

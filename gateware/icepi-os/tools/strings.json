@@ -2249,20 +2249,20 @@
   "vi": "Đã là bản mới nhất: %s.",
   "it": "Già aggiornato: versione %s."
  },
- "更新 Icepi Zero": {
-  "zh-Hant": "更新 Icepi Zero",
-  "ja": "Icepi Zero を更新",
-  "ko": "Icepi Zero 업데이트",
-  "en": "Update Icepi Zero",
-  "es": "Actualizar Icepi Zero",
-  "hi": "Icepi Zero अपडेट करें",
-  "ar": "تحديث Icepi Zero",
-  "pt": "Atualizar Icepi Zero",
-  "fr": "Mettre à jour Icepi Zero",
-  "ru": "Обновить Icepi Zero",
-  "de": "Icepi Zero aktualisieren",
-  "vi": "Cập nhật Icepi Zero",
-  "it": "Aggiorna Icepi Zero"
+ "更新 ICEPi OS": {
+  "zh-Hant": "更新 ICEPi OS",
+  "ja": "ICEPi OS を更新",
+  "ko": "ICEPi OS 업데이트",
+  "en": "Update ICEPi OS",
+  "es": "Actualizar ICEPi OS",
+  "hi": "ICEPi OS अपडेट करें",
+  "ar": "تحديث ICEPi OS",
+  "pt": "Atualizar ICEPi OS",
+  "fr": "Mettre à jour ICEPi OS",
+  "ru": "Обновить ICEPi OS",
+  "de": "ICEPi OS aktualisieren",
+  "vi": "Cập nhật ICEPi OS",
+  "it": "Aggiorna ICEPi OS"
  },
  "正在校验…": {
   "zh-Hant": "正在驗證…",
@@ -2279,20 +2279,20 @@
   "vi": "Đang kiểm tra…",
   "it": "Verifica…"
  },
- "不是 Icepi Zero 的系统镜像，或文件已损坏。": {
-  "zh-Hant": "不是 Icepi Zero 的系統映像，或檔案已損毀。",
-  "ja": "Icepi Zero のシステムイメージではないか、ファイルが壊れています。",
-  "ko": "Icepi Zero 시스템 이미지가 아니거나 파일이 손상되었습니다.",
-  "en": "Not an Icepi Zero system image, or the file is damaged.",
-  "es": "No es una imagen del sistema de Icepi Zero, o el archivo está dañado.",
-  "hi": "यह Icepi Zero की सिस्टम इमेज नहीं है या फ़ाइल खराब है।",
-  "ar": "ليست صورة نظام Icepi Zero أو أن الملف تالف",
-  "pt": "Não é uma imagem do sistema do Icepi Zero, ou o arquivo está danificado.",
-  "fr": "Ce n'est pas une image système Icepi Zero, ou le fichier est endommagé.",
-  "ru": "Это не образ системы Icepi Zero, или файл повреждён.",
-  "de": "Kein Systemabbild für Icepi Zero, oder die Datei ist beschädigt.",
-  "vi": "Không phải ảnh hệ thống Icepi Zero, hoặc tệp bị hỏng.",
-  "it": "Non è un'immagine di sistema per Icepi Zero, o il file è danneggiato."
+ "不是 ICEPi OS 的系统镜像，或文件已损坏。": {
+  "zh-Hant": "不是 ICEPi OS 的系統映像，或檔案已損毀。",
+  "ja": "ICEPi OS のシステムイメージではないか、ファイルが壊れています。",
+  "ko": "ICEPi OS 시스템 이미지가 아니거나 파일이 손상되었습니다.",
+  "en": "Not an ICEPi OS system image, or the file is damaged.",
+  "es": "No es una imagen del sistema de ICEPi OS, o el archivo está dañado.",
+  "hi": "यह ICEPi OS की सिस्टम इमेज नहीं है या फ़ाइल खराब है।",
+  "ar": "ليست صورة نظام ICEPi OS أو أن الملف تالف",
+  "pt": "Não é uma imagem do sistema do ICEPi OS, ou o arquivo está danificado.",
+  "fr": "Ce n'est pas une image système ICEPi OS, ou le fichier est endommagé.",
+  "ru": "Это не образ системы ICEPi OS, или файл повреждён.",
+  "de": "Kein Systemabbild für ICEPi OS, oder die Datei ist beschädigt.",
+  "vi": "Không phải ảnh hệ thống ICEPi OS, hoặc tệp bị hỏng.",
+  "it": "Non è un'immagine di sistema per ICEPi OS, o il file è danneggiato."
  },
  "把系统从 %s 版换成 %s 版。\n写入时不能断电，否则会无法启动，要用电脑重新写入。": {
   "zh-Hant": "把系統從 %s 版換成 %s 版。\n寫入時不能斷電，否則會無法啟動，要用電腦重新寫入。",

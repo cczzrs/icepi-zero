@@ -1,14 +1,14 @@
-# icepi-os：Icepi Zero 上的旋钮小系统
+# ICEPi OS：Icepi Zero 上的旋钮小系统
 
 给 [Icepi Zero](https://github.com/cheyao/icepi-zero) FPGA 开发板做的一个带屏幕和旋钮的小系统：上电就进菜单（14 种界面语言，默认简体中文），能管理 SD 卡文件、查看硬件状态，还能**从菜单里选一个 FPGA 比特流，写入后自动重启进入**。断电再上电，又回到菜单。
 
-*A tiny menu system for the Icepi Zero FPGA board: ST7789 screen, EC11 knob, SD card files, and an on-device bitstream launcher. Docs are in Chinese; the original board README follows below.*
+*ICEPi OS, a tiny menu system for the Icepi Zero FPGA board: ST7789 screen, EC11 knob, SD card files, and an on-device bitstream launcher. Docs are in Chinese; the original board README follows below.*
 
 **源码和完整文档：[gateware/icepi-os](gateware/icepi-os/README.md)**
 
 ## 成品
 
-<img src="gallery/icepi-os-front.jpg" width="720" alt="icepi-os 运行中：中间的屏幕显示主菜单，左边是旋钮和 K0 按键，右边是 Icepi Zero 开发板">
+<img src="gallery/icepi-os-front.jpg" width="720" alt="ICEPi OS 运行中：中间的屏幕显示主菜单，左边是旋钮和 K0 按键，右边是 Icepi Zero 开发板">
 
 正面。左半部分是 2.4 寸 320×240 的 ST7789 屏，屏板上带一个 EC11 旋钮和一个 K0 按键；右半部分是 Icepi Zero。屏幕上是主菜单，四个应用是系统设置、文件管理、硬件资源、自定义程序，当前选中系统设置：整格白底，图标放大。界面其实只有黑白灰，照片里的蓝紫色和条纹是拍屏幕时产生的。
 

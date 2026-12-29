@@ -1,4 +1,4 @@
-/* icepi-os：启动和主菜单 */
+/* ICEPi OS：启动和主菜单 */
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -68,7 +68,7 @@ static bool animate(int sel)
 
 static void draw_menu(int sel)
 {
-	ui_frame("Icepi Zero", T("转动：选择　按下：进入"));
+	ui_frame(OS_NAME, T("转动：选择　按下：进入"));
 	gfx_rect(0, BAR_H - 3, LCD_W, 5, C_BG); /* 上下两条线也与竖线相交，改成两段 */
 	gfx_rect(0, LCD_H - BAR_H - 2, LCD_W, 5, C_BG);
 	ui_line(BAR_H - 1, true);

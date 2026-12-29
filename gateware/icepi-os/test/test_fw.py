@@ -282,7 +282,7 @@ class TestFirmware(FirmwareCase):
         self.assertIn("深层文件名", s["sub"])
         self.assertIn("|/文档/子目录|", s["sub"])
         self.assertIn("|/文档|", s["up"])
-        self.assertIn("Icepi Zero", s["menu"])
+        self.assertIn("ICEPi OS", s["menu"])
 
     def test_text(self):
         s = self.run_fw("n o n n o s:act o s:text n n n s:scroll b o n o s:info b "
@@ -312,13 +312,14 @@ class TestFirmware(FirmwareCase):
         self.assertIn("readme.txt", s["ok"])
         s = self.run_fw("n o x o s:pulled b s:menu")
         self.assertIn("没有检测到 SD 卡", s["pulled"])
-        self.assertIn("Icepi Zero", s["menu"])
+        self.assertIn("ICEPi OS", s["menu"])
 
     def test_hardware(self):
         s = self.run_fw("n n o s:list o s:hw " + "n "*11 + "o s:hw2 b n o s:screen b")
         self.assertEqual(s["list"].split("|")[1:], ["硬件资源", "按下：选择　K0：返回", "Icepi Zero", "",
                                                     "显示屏 2.4 TFT + EC11", "", "ESP32-S3", "未连接"])
         self.assertIn("|分辨率|320 x 240|驱动芯片|ST7789|接口|SPI 25 MHz|亮度|80%|旋钮计数|", s["screen"])
+        self.assertIn("|Icepi Zero|转动：滚动　K0：返回|ICEPi OS|1.0.0|", s["hw"])
         self.assertIn("|SDRAM|32 MB", s["hw"])
         self.assertIn("|SD 卡容量|64 MB", s["hw"])
         self.assertIn("LED 0 亮", s["hw2"])

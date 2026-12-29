@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""经 USB 串口把文件写进板上的 SD 卡，不用拔卡。板子要正在运行 icepi-os。
+"""经 USB 串口把文件写进板上的 SD 卡，不用拔卡。板子要正在运行 ICEPi OS。
 
 用法：python3 tools/put.py [-f] [--to 目录] 文件...
   .bit 默认放到 /bit/，.bin 放到 /esp32/，.img 放到 /system/，其他文件放到根目录。
@@ -58,7 +58,7 @@ def put(port, data, path, overwrite=False, progress=lambda done, total: None):
         if wait_reply(port, 1, "OK"):
             break
     else:
-        raise Error("板子没有应答。确认正在运行 icepi-os，且不在写入比特流")
+        raise Error("板子没有应答。确认正在运行 ICEPi OS，且不在写入比特流")
 
     state = wait_reply(port, 60, "READY", "SAME")
     if state != "READY":

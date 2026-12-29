@@ -1,9 +1,9 @@
-# icepi-os
+# ICEPi OS
 
 Icepi Zero v1.3 的小系统：2.4 寸 320×240 ST7789 屏（4 线 SPI）+ EC11 旋钮 + K0 按键。
 LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，界面支持 14 种语言，默认简体中文。
 
-<img src="../../gallery/icepi-os-ui.png" width="560" alt="icepi-os 界面截图">
+<img src="../../gallery/icepi-os-ui.png" width="560" alt="ICEPi OS 界面截图">
 
 旋钮转动 = 移动，按下 = 确定，K0 = 返回。
 
@@ -85,12 +85,12 @@ FPGA 里的 USB 主机（`usbhost.py`）只做全速 12 Mb/s 的收发，协议�
 
 - **从 GitHub 下载最新版**：经 ESP32-S3 的 Wi-Fi 下载[最新发布版](https://github.com/cczzrs/icepi-zero/releases/latest)。
   没连 Wi-Fi 时先让你选网络。只下载卡上没有或内容不同的文件，旧版本留着，可以退回去。
-- **选中 `icepi-zero-版本.img`**：更新 Icepi Zero 的比特流和固件，约半分钟，写完自动重启进新系统。
+- **选中 `icepi-zero-版本.img`**：更新 ICEPi OS（比特流和固件），约半分钟，写完自动重启进新系统。
 - **选中 `esp32-s3-版本.bin`**：更新 ESP32-S3 的配套程序，Wi-Fi 密码保留。
 
 正在运行的版本右边标着“当前版本”。不联网也能更新：在电脑上 `make put FILES=xxx.img`，它会放到 `/system/`。
 
-**更新 Icepi Zero 时不能断电。** 断电会让板子无法启动，要接电脑用 `make install` 重新写入。
+**更新 ICEPi OS 时不能断电。** 断电会让板子无法启动，要接电脑用 `make install` 重新写入。
 没焊飞线的板子写完后不会自动重启，断电再上电即可。
 
 怎样保证文件是对的：
@@ -100,6 +100,7 @@ FPGA 里的 USB 主机（`usbhost.py`）只做全速 12 Mb/s 的收发，协议�
 
 发布新版：改 `VERSION`，运行 `make release`，把 `build/release/` 里的三个文件放进一个 GitHub 发布版（不能是草稿或预发布）。
 下载地址写在 `firmware/app_system.c` 的 `RELEASE`。
+清单开头的 `icepi-os`、镜像文件名和下载地址不要改：已装机的板子靠它们更新。
 
 ## 环境
 
@@ -119,7 +120,7 @@ pip install meson ninja pyserial
 - `make build`：构建比特流和固件
 - `make debug`：载入 SRAM，再经串口载入固件；断电后恢复原样
 - `make install`：写入 Flash，上电自动运行。**会覆盖 0 地址现有的比特流**
-- `make put FILES="a.bit 说明.txt"`：经 USB 把文件写进板上的 SD 卡，不用拔卡。板子要正在运行 icepi-os。
+- `make put FILES="a.bit 说明.txt"`：经 USB 把文件写进板上的 SD 卡，不用拔卡。板子要正在运行 ICEPi OS。
   `.bit` 放到 `/bit/`，`.bin` 放到 `/esp32/`，`.img` 放到 `/system/`，其他放到根目录；同名但内容不同时拒绝，加 `FORCE=1` 覆盖。指定目录用 `tools/put.py --to 目录`。
   每帧和整个文件都有 CRC，先写 `.part` 临时文件，读回校验通过才改名；100 KB 约 3 秒
 - `make agent`：编译 ESP32-S3 的配套程序，得到 `build/icepi-agent.bin`

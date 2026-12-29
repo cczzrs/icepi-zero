@@ -4,6 +4,8 @@
 
 #include <stdbool.h>
 
+#define OS_NAME "ICEPi OS" /* 系统的名字；"Icepi Zero" 只指开发板 */
+
 void app_settings(void);
 void app_files(void);
 void app_hardware(void);
