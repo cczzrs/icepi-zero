@@ -117,8 +117,8 @@ static void snapshot(const char *name)
 
 uint8_t *hal_fast(void)
 {
-	static uint8_t ram[HAL_FAST_SIZE];
-	return ram;
+	static uint32_t ram[HAL_FAST_SIZE / 4];
+	return (uint8_t *)ram;
 }
 uint32_t hal_ram_used(void) { return 3000000; }
 void *hal_spare(uint32_t *size)

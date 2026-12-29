@@ -24,7 +24,7 @@ SCRIPTS = {
     "settings": "o n o n n o b s:after",
     "files":    test_fw.SD + "s:root n o o s:text b n o n n o n o s:deleted",
     "hardware": "n n o s:hw b p o o n o s:sdram",
-    "image":    test_fw.SD + "o n o o i s:image b s:back",
+    "image":    test_fw.SD + "o n o o i i s:image b s:back",
     "run":      "p o n o n o s:end",
 }
 

@@ -252,13 +252,14 @@ static bool bulk_read(uint8_t *buf, uint32_t len)
 
 	while (len) {
 		uint8_t packet[64];
-		int     n = receive(bulk.in, &bulk.in_toggle, packet);
+		int     n = receive(bulk.in, &bulk.in_toggle, len < 64 ? packet : buf);
 
 		if (n == NO_DATA && hal_ms() - t0 < 5000)
 			continue;
 		if (n <= 0 || n > (int)len)
 			return false;
-		memcpy(buf, packet, n);
+		if (len < 64)
+			memcpy(buf, packet, n);
 		buf += n;
 		len -= n;
 		t0 = hal_ms();

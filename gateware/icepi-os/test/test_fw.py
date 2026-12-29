@@ -158,11 +158,11 @@ PASSES = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), 
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
-def make_png(w, h, color=2, depth=8, interlace=False, level=6, strategy=0, seed=1):
-    """返回 PNG 和它在黑底上应有的颜色 [(r, g, b)]。每行轮流用五种预测。"""
+def make_png(w, h, color=2, depth=8, interlace=False, level=6, strategy=0, seed=1, noise=True):
+    """返回 PNG 和它在黑底上应有的颜色 [(r, g, b)]。每行轮流用五种预测。没有噪点的压缩后多是长片段。"""
     rnd, top, n = random.Random(seed), (1 << depth) - 1, CHANNELS[color]
     palette = [tuple(rnd.randrange(256) for _ in range(4)) for _ in range(top + 1 if color == 3 else 0)]
-    wave = lambda x, y, c: (x*(c + 1)*top//w + y*top//h + rnd.randrange(max(top//16, 2))) % (top + 1)
+    wave = lambda x, y, c: (x*(c + 1)*top//w + y*top//h + (rnd.randrange(max(top//16, 2)) if noise else 0)) % (top + 1)
     px   = [[[wave(x, y, c) for c in range(n)] for x in range(w)] for y in range(h)]
     want = []
     for row in px:
@@ -213,7 +213,7 @@ def make_jpeg(w, h, mode="RGB", exif=1, **options):
 
 def on_screen(w, h, want):
     """缩小到整屏后每点的 RGB565，其余是黑色。"""
-    ow, oh = (320, h*320//w) if w*240 > h*320 and w > 320 else (max(w*240//h, 1), 240) if h > 240 else (w, h)
+    ow, oh = (320, max(h*320//w, 1)) if w*240 > h*320 and w > 320 else (max(w*240//h, 1), 240) if h > 240 else (w, h)
     total  = {}
     for i, p in enumerate(want):
         t = total.setdefault((i//w*oh//h, i % w*ow//w), [0, 0, 0, 0])
@@ -713,6 +713,9 @@ class TestFiles(FirmwareCase):
         kinds = [(50, 40, dict(color=c, depth=d, interlace=i)) for c, depths in
                  {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}.items() for d in depths for i in (0, 1)]
         kinds += [(700, 300, dict(color=0)), (300, 700, dict(interlace=1)), (321, 240, {}), (1, 500, {}), (3, 2, dict(interlace=1)),
+                  # 一行分成多段；最宽的；解压后超过 1 MB
+                  (2600, 8, {}), (2600, 8, dict(color=6)), (2600, 8, dict(color=6, depth=16)), (16384, 2, dict(color=6, depth=16)),
+                  (1500, 200, dict(color=6)), *((400, 200, dict(color=c, noise=False)) for c in (0, 2, 4, 6)),
                   (100, 90, dict(level=0)), (100, 90, dict(strategy=zlib.Z_FIXED)), (100, 90, dict(strategy=zlib.Z_HUFFMAN_ONLY))]
         files, want = {}, []
         for i, (w, h, k) in enumerate(kinds):
@@ -782,7 +785,7 @@ class TestFiles(FirmwareCase):
         subprocess.run(["cc", "-g", "-O1", "-Wall", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", FW,
                         os.path.join(HERE, "image_fuzz.c"), *(os.path.join(FW, f) for f in ("image.c", "png.c", "jpeg.c")), "-o", exe], check=True)
         good = [make_png(60, 50, **k)[0] for k in (dict(color=0), dict(color=3, depth=4, interlace=1), dict(color=6, depth=16),
-                                                   dict(strategy=zlib.Z_FIXED))]
+                                                   dict(strategy=zlib.Z_FIXED))] + [make_png(1200, 6, color=6)[0]]
         if PIL:
             good += [make_jpeg(100, 70, **k)[0] for k in (dict(), dict(progressive=True), dict(progressive=True, subsampling=0, exif=6),
                                                           dict(restart_marker_blocks=3))]

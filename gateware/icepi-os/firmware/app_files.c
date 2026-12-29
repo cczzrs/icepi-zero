@@ -93,7 +93,7 @@ static struct {
 	bool     net;
 	uint32_t left; /* 还没读出的字节数 */
 	FIL      file;
-	uint8_t  buf[4096];
+	uint8_t  buf[32768];
 } src;
 
 #define NET_ERROR(line) (!strcmp(line, "err denied") ? T("打不开：要用户名和密码。\n现在只能打开不用密码的共享。") \

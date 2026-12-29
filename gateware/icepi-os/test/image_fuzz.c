@@ -15,8 +15,8 @@ static int      size, len, pos;
 void gfx_rect(int x, int y, int w, int h, uint16_t color) { memset(fb, 0, sizeof(fb)); }
 uint8_t *hal_fast(void)
 {
-	static uint8_t ram[HAL_FAST_SIZE];
-	return ram;
+	static uint32_t ram[HAL_FAST_SIZE / 4];
+	return (uint8_t *)ram;
 }
 void *hal_spare(uint32_t *size)
 {
