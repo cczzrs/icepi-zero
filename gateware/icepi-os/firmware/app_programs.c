@@ -6,6 +6,7 @@
 #include "fs.h"
 #include "hal.h"
 #include "lang.h"
+#include "settings.h"
 #include "ui.h"
 
 #define BIT_DIR   "/bit"
@@ -114,6 +115,7 @@ void run_bitstream(const char *path)
 			return;
 		}
 		error = program(start, size - start);
+		settings_updated(1 << AREA_APP);
 		hal_log("[run] program: %s\n", error ? error : "ok, pulling PROGRAMN");
 	}
 	f_close(&file);

@@ -18,12 +18,18 @@ bool rom_md5(uint32_t addr, uint32_t len, uint8_t md5[16]);
 void rom_finish(void); /* 复位，运行新程序 */
 
 /* ---- 配套程序：一行一条命令，见 esp32/src/main.cpp */
-int  agent_version(uint32_t timeout_ms); /* 没有应答返回 0 */
+#define AGENT_FILES 4 /* 从这一版起能对时、列文件和读文件 */
+int  agent_version(uint32_t timeout_ms); /* 没有应答返回 0。顺便对时 */
 extern char agent_release[16]; /* 它是哪个发布版的，由 agent_version 更新；1 版没有，为空 */
 bool agent_send(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* 读一行应答，去掉开头的 @。命令结束（ok、err）或超时返回 false，*ok 表示是否成功 */
+/* 读一行应答，去掉开头的 @。命令结束（ok、err）或超时返回 false，*ok 表示是否成功；
+ * 失败时 buf 是 "err 原因"，超时是空的 */
 bool agent_line(char *buf, int size, uint32_t timeout_ms, bool *ok);
 int  agent_byte(void); /* 不等待，没有数据返回 -1 */
+/* 名称、密码和路径用十六进制传；空的写成 - */
+void to_hex(const char *s, char *out);
+void from_hex(const char *s, char *out, int size);
+void agent_abort(void); /* 让它停止发送文件内容，并丢掉路上的数据 */
 bool agent_do(uint32_t timeout_ms); /* 不关心内容，等到命令结束 */
 
 /* ---- MD5 */

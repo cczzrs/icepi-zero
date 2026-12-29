@@ -16,13 +16,15 @@ import test_fw
 
 RUN  = os.path.join(sim_soc.OUT, "run")
 BIT  = test_fw.make_bit(size=9000)
-FILES = {"readme.txt": "你好，SD 卡。".encode(), "删除我.txt": b"x" * 5000, "bit/small.bit": BIT}
+FILES = {"readme.txt": "你好，SD 卡。".encode(), "删除我.txt": b"x" * 5000, "bit/small.bit": BIT,
+         "bit/z.png": test_fw.make_png(400, 90, color=6)[0]}
 
 SCRIPTS = {
     "menu":     "s:menu n s:menu1 p p s:menu3",
     "settings": "o n o n n o b s:after",
-    "files":    "n o s:root n o o s:text b n o n n o n o s:deleted",
-    "hardware": "n n o s:hw",
+    "files":    test_fw.SD + "s:root n o o s:text b n o n n o n o s:deleted",
+    "hardware": "n n o s:hw b p o o n o s:sdram",
+    "image":    test_fw.SD + "o n o o i s:image b s:back",
     "run":      "p o n o n o s:end",
 }
 
@@ -98,6 +100,11 @@ class TestSim(unittest.TestCase):
         with open(os.path.join(RUN, "files", "sd.img"), "rb") as a, \
              open(os.path.join(RUN, "host", "sd.img"), "rb") as b:
             self.assertEqual(a.read(), b.read())  # 删除后整张卡一致
+
+    def test_image(self):
+        self.check("image")
+        for shot in ("image", "back"):
+            self.assertEqual(ppm("image", shot), host_ppm(SCRIPTS["image"], shot), shot)
 
     def test_hardware(self):
         self.check("hardware")

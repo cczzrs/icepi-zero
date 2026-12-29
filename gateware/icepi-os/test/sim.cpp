@@ -1,5 +1,5 @@
 // 整机仿真的外部模型：ST7789、SPI 模式 SDHC 卡、W25Q128、EC11。
-// 用法：Vsim <SD 镜像> <Flash 镜像> <脚本>，脚本格式同 hal_host.c 的 n p o b s:名字
+// 用法：Vsim <SD 镜像> <Flash 镜像> <脚本>，脚本格式同 hal_host.c 的 n p o b i s:名字
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -346,7 +346,7 @@ int main(int argc, char **argv)
 			}
 			ev.pop_front();
 		}
-		if (ev.empty() && !reboot && cycle > next && cycle > activity + QUIET) {
+		if (lcd.on && ev.empty() && !reboot && cycle > next && cycle > activity + QUIET) {
 			if (pressed_at)
 				printf("LATENCY %llu\n", (unsigned long long)(lcd.last_pixel > pressed_at ? lcd.last_pixel - pressed_at : 0));
 			pressed_at = 0;
@@ -361,9 +361,10 @@ int main(int argc, char **argv)
 				ev.push_back({cycle, t[0] == 'o' ? 2 : 3});
 				ev.push_back({cycle + 20000, t[0] == 'o' ? 2 : 3});
 				break;
+			case 'i': next = cycle + 25000000; break; // 解码图像时没有总线活动
 			case 's': lcd.save(t.substr(2)); break;
 			}
-			if (t[0] != 's') {
+			if (t[0] != 's' && t[0] != 'i') {
 				pressed_at = ev.back().first;
 				if (t[0] == 'o' || t[0] == 'b') pressed_at = cycle;
 				next = ev.back().first + QUIET;

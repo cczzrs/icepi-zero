@@ -51,10 +51,10 @@ def wait_reply(port, timeout, *wanted):
 def put(port, data, path, overwrite=False, progress=lambda done, total: None):
     """返回 "DONE"（已写入）或 "SAME"（卡上已有相同文件）。"""
     args = f"{len(data)} {zlib.crc32(data):08x} {int(overwrite)} {path}".encode()
-    cmd  = b"\nICEPI-PUT %08x %s\n" % (zlib.crc32(args), args)
+    line = lambda name, args: b"\n%s %08x %s\n" % (name, zlib.crc32(args), args)
     for _ in range(5):  # 板子画屏时可能漏收命令，重发即可
         port.reset_input_buffer()
-        port.write(cmd)
+        port.write(line(b"ICEPI-TIME", b"%d" % time.time()) + line(b"ICEPI-PUT", args))
         if wait_reply(port, 1, "OK"):
             break
     else:

@@ -52,6 +52,12 @@ void hal_usb_ctrl(int port, bool sof, bool reset); /* sof：每 1 ms 发心跳�
  * 返回应答的字节数（从 PID 起，含 CRC16，校验已查过）；0 没有应答，-1 应答有错 */
 int  hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68]);
 
+/* 片上内存，写它比写 SDRAM 快得多。固件其他地方不用；内容不保留 */
+#define HAL_FAST_SIZE 8192
+uint8_t *hal_fast(void);
+
+uint32_t hal_ram_used(void); /* 固件的程序和数据占用的 SDRAM 字节数，从 SDRAM 开头算起 */
+
 void hal_reboot(void); /* 拉低 PROGRAMN；1 秒后仍返回说明没有重启 */
 
 static inline bool flash_range_ok(uint32_t addr, uint32_t len)

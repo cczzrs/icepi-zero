@@ -30,10 +30,7 @@
 #define FF_USE_TRIM        0
 #define FF_FS_TINY         0
 #define FF_FS_EXFAT        0  /* 只支持 FAT12/16/32 */
-#define FF_FS_NORTC        1
-#define FF_NORTC_MON       1
-#define FF_NORTC_MDAY      1
-#define FF_NORTC_YEAR      2026
+#define FF_FS_NORTC        0  /* 时间见 clock.c */
 #define FF_FS_NOFSINFO     0
 #define FF_FS_LOCK         0
 #define FF_FS_REENTRANT    0

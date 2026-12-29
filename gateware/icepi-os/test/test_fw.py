@@ -9,9 +9,11 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import unittest
+import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import mkrelease
@@ -20,12 +22,14 @@ from mkrelease import make_manifest
 HERE  = os.path.dirname(os.path.abspath(__file__))
 ROOT  = os.path.dirname(HERE)
 FW    = os.path.join(ROOT, "firmware")
-OUT   = os.path.join(ROOT, "build", "host")
+OUT   = os.environ.get("FW_OUT", os.path.join(ROOT, "build", "host"))  # 不同目录可以同时运行
 LITEX = os.environ.get("LITEX", os.path.expanduser("~/litex"))
 FATFS = os.path.join(LITEX, "litex/litex/soc/software/libfatfs")
 EXE   = os.path.join(OUT, "fw")
 
 APP = 0x400000
+
+SD = "n o o n n o "  # 主菜单 → 文件管理 → Icepi Zero → TF Card
 
 
 def make_bit(idcode=0x41111043, size=300000, tail=True):
@@ -71,7 +75,7 @@ def esp_merged(size, seed, text=b""):
     return bytes(d)
 
 
-AGENT = esp_merged(300000, 1, b"icepi-agent 2 1.0.0\0")
+AGENT = esp_merged(300000, 1, b"icepi-agent 4 1.0.0\0")
 ESP_FILES = {
     "esp32/a-agent.bin": AGENT,
     "esp32/b-app.bin": esp_app(100001, 2),
@@ -107,7 +111,7 @@ def build():
           "-I", OUT, "-I", FW]
     objs = []
     for src, extra in [("main.c", ["-Dmain=firmware_main"]), ("gfx.c", ["-Dgfx_text=gfx_text_real", "-Dgfx_flush=gfx_flush_real", "-Dgfx_small=gfx_small_real"]),
-                       ("ui.c", []), ("fs.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []),
+                       ("ui.c", []), ("fs.c", []), ("clock.c", []), ("png.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []),
                        ("app_hardware.c", []), ("app_programs.c", []), ("app_system.c", []), ("sha256.c", []),
                        ("app_esp32.c", []), ("esp32.c", []), ("usbhost.c", []), ("font.S", []),
                        (os.path.join(OUT, "ff.c"), []), (os.path.join(OUT, "ffunicode.c"), []),
@@ -143,6 +147,63 @@ def setUpModule():
     os.makedirs(os.path.join(OUT, "lang"))
 
 
+PASSES = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+
+def make_png(w, h, color=2, depth=8, interlace=False, level=6, strategy=0, seed=1):
+    """返回 PNG 和它在黑底上应有的颜色 [(r, g, b)]。每行轮流用五种预测。"""
+    rnd, top, n = random.Random(seed), (1 << depth) - 1, CHANNELS[color]
+    palette = [tuple(rnd.randrange(256) for _ in range(4)) for _ in range(top + 1 if color == 3 else 0)]
+    wave = lambda x, y, c: (x*(c + 1)*top//w + y*top//h + rnd.randrange(max(top//16, 2))) % (top + 1)
+    px   = [[[wave(x, y, c) for c in range(n)] for x in range(w)] for y in range(h)]
+    want = []
+    for row in px:
+        for p in row:
+            v = palette[p[0]] if color == 3 else [c >> 8 if depth == 16 else c*255//top for c in p]
+            a = v[-1] if color in (3, 4, 6) else 255
+            want.append(tuple(c*a//255 for c in (v[:3] if color & 2 else v[:1]*3)))
+    raw, bpp = b"", max(1, n*depth//8)
+    for x0, y0, dx, dy in PASSES if interlace else [(0, 0, 1, 1)]:
+        cols, above = range(x0, w, dx), None
+        for k, y in enumerate(range(y0, h, dy) if cols else ()):
+            samples = [c for x in cols for c in px[y][x]]
+            line = (b"".join(c.to_bytes(2, "big") for c in samples) if depth == 16 else
+                    int("".join(f"{c:0{depth}b}" for c in samples).ljust((len(samples)*depth + 7)//8*8, "0"), 2)
+                    .to_bytes((len(samples)*depth + 7)//8, "big"))
+            above = above or bytes(len(line))
+            out   = bytearray([k % 5])
+            for i, v in enumerate(line):
+                a, b, c = line[i - bpp] if i >= bpp else 0, above[i], above[i - bpp] if i >= bpp else 0
+                out.append(v - (0, a, b, (a + b)//2, min((a, b, c), key=lambda q: abs(a + b - c - q)))[k % 5] & 255)
+            raw, above = raw + out, line
+    z    = zlib.compressobj(level, zlib.DEFLATED, 15, 8, strategy)
+    data = z.compress(raw) + z.flush()
+    part = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    png  = b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">2I5B", w, h, depth, color, 0, 0, interlace)) + part(b"tEXt", b"a\0b")
+    if color == 3:
+        png += part(b"PLTE", b"".join(bytes(p[:3]) for p in palette)) + part(b"tRNS", bytes(p[3] for p in palette))
+    for i in range(0, len(data), 700):  # 分成多块，中间夹一个空块
+        png += part(b"IDAT", data[i:i + 700]) + (part(b"IDAT", b"") if i == 0 else b"")
+    return png + part(b"IEND", b""), want
+
+
+def on_screen(w, h, want):
+    """缩小到整屏后每点的 RGB565，其余是黑色。"""
+    ow, oh = (320, h*320//w) if w*240 > h*320 and w > 320 else (max(w*240//h, 1), 240) if h > 240 else (w, h)
+    total  = {}
+    for i, p in enumerate(want):
+        t = total.setdefault((i//w*oh//h, i % w*ow//w), [0, 0, 0, 0])
+        for c in range(3):
+            t[c] += p[c]
+        t[3] += 1
+    out = [(0, 0, 0)]*(320*240)
+    for (y, x), t in total.items():
+        r, g, b = (c//t[3] for c in t[:3])
+        out[((240 - oh)//2 + y)*320 + (320 - ow)//2 + x] = ((r >> 3)*255//31, (g >> 2)*255//63, (b >> 3)*255//31)
+    return b"".join(map(bytes, out))
+
+
 class FirmwareCase(unittest.TestCase):
     def setUp(self):
         self.img   = os.path.join(OUT, "sd.img")
@@ -164,6 +225,13 @@ class FirmwareCase(unittest.TestCase):
             f.seek(addr)
             return f.read(n)
 
+    def selected_row(self, shot):
+        """选中行（白底）在屏上是第几行。"""
+        data = read(os.path.join(OUT, shot + ".ppm"))[-320*240*3:]
+        rows = [r for r in range(8) if data[((24 + r*24 + 2)*320 + 160)*3] > 200]
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
 
 class TestFirmware(FirmwareCase):
     def test_menu(self):
@@ -183,7 +251,7 @@ class TestFirmware(FirmwareCase):
 
     def test_settings_default(self):
         self.run_fw("o n o o b")
-        self.run_fw("o n n n n n o s:x b")
+        self.run_fw("o n n n n n n o s:x b")
         self.assertIn("BACKLIGHT 100", self.out)
         self.run_fw("s:x")
         self.assertTrue(self.out.startswith("MODE 0 0\nBACKLIGHT 80"))
@@ -204,7 +272,7 @@ class TestFirmware(FirmwareCase):
 
     def test_about(self):
         """默认 0-0.cc：只有选中的图标放大；CONG：全部始终最大，选中底色仍跟着走。断电后还在，恢复默认会复原。"""
-        about = "n n n n n n "
+        about = "n n n n n n n "
         s = self.run_fw(
             "s:a0 n s:a1 p o " + about + "s:set o s:cong b s:c0 n s:c1 n s:c2 n s:c3")
         self.assertTrue(s["set"].endswith("|关于|0-0.cc"), s["set"])
@@ -217,7 +285,7 @@ class TestFirmware(FirmwareCase):
             w, sel = self.icon_widths(f"c{n}")
             self.assertEqual(sel, n)
             self.assertTrue(all(x > 45 for x in w), w)
-        s = self.run_fw("s:b0 o n n n n n o s:reset b s:b1")
+        s = self.run_fw("s:b0 o n n n n n n o s:reset b s:b1")
         self.assertTrue(all(x > 45 for x in self.icon_widths("b0")[0]))
         self.assertTrue(s["reset"].endswith("|关于|0-0.cc"))
         self.assertFalse(all(x > 45 for x in self.icon_widths("b1")[0]))
@@ -225,7 +293,7 @@ class TestFirmware(FirmwareCase):
     def test_language_kept(self):
         """语言断电后还在；恢复默认不改语言；旧版 8 字节的设置能升级。"""
         self.run_fw("o o n n n n o s:x b")
-        s = self.run_fw("s:menu o n n n n n o s:reset b s:menu2")
+        s = self.run_fw("s:menu o n n n n n n o s:reset b s:menu2")
         self.assertIn("|Settings|", s["menu"])
         self.assertIn("|Language|English|", s["reset"])
         self.assertIn("|Settings|", s["menu2"])
@@ -241,10 +309,11 @@ class TestFirmware(FirmwareCase):
         import json
         strings = json.loads(read(os.path.join(ROOT, "tools", "strings.json")))
         codes = list(strings["亮度"])
-        pages = ("s:menu o s:set b n o s:root n n o s:act n o s:info b o n n o s:del b b "
+        pages = ("s:menu o s:set n n n n n o s:zone b b n o s:addr o s:store o s:flash o s:part b b n o s:sdram b "
+                 "n o s:root n n o s:act n o s:info b o n n o s:del b b b b "
                  "n o s:dev o s:hw n n n n n n n n n n n o s:hw2 b n o s:screen b b "
                  "n o s:prog n o s:run n o s:done b n o s:e1 b n o s:e2 b n o s:e3 b n o s:e4 b b "
-                 "p p o s:root2 x o s:nocard b")
+                 "p p o o n n o s:root2 x o s:nocard b")
         for i, code in enumerate(codes, 1):
             with self.subTest(code):
                 if os.path.exists(self.flash):
@@ -275,42 +344,43 @@ class TestFirmware(FirmwareCase):
         self.assertEqual(used, keys)
 
     def test_browse(self):
-        s = self.run_fw("n o s:root n o s:docs o s:sub b s:up b s:root2 b s:menu")
+        s = self.run_fw(SD + "s:root n o s:docs o s:sub b s:up b s:root2 b b b s:menu")
         self.assertEqual(s["root"].split("|")[1:],
-                         ["/", "按下：打开　K0：上一级", "bit", "目录 >", "文档", "目录 >",
-                          "readme.txt", f"{len(FILES['readme.txt'])} B", "二进制.dat", "256 B", "空文件.txt", "0 B"])
+                         ["TF Card", "按下：打开　K0：上一级", "bit", "目录 >", "文档", "目录 >",
+                          "readme.txt", f"{len(FILES['readme.txt'])} B -", "二进制.dat", "256 B -", "空文件.txt", "0 B -"])
         self.assertIn("深层文件名", s["sub"])
-        self.assertIn("|/文档/子目录|", s["sub"])
-        self.assertIn("|/文档|", s["up"])
+        self.assertIn("|TF Card/文档/子目录|", s["sub"])
+        self.assertIn("|TF Card/文档|", s["up"])
         self.assertIn("ICEPi OS", s["menu"])
 
     def test_text(self):
-        s = self.run_fw("n o n n o s:act o s:text n n n s:scroll b o n o s:info b "
+        s = self.run_fw(SD + "n n o s:act o s:text n n n s:scroll b o n o s:info b "
                         "n o o s:bin b n o o s:empty")
         self.assertNotIn("运行", s["act"])
         self.assertIn("第一行：中文文本。", s["text"])
         self.assertNotIn("第一行", s["scroll"])
-        self.assertIn("路径：/readme.txt", s["info"])
+        self.assertIn("路径：TF Card/readme.txt", s["info"])
         self.assertIn("不是文本文件", s["bin"])
         self.assertIn("空文件", s["empty"])
 
     def test_delete(self):
         # 默认选"取消"：不删除
-        s = self.run_fw("n o n n o n n o s:ask o s:list")
+        s = self.run_fw(SD + "n n o n n o s:ask o s:list")
         self.assertIn("删除后不能恢复", s["ask"])
         self.assertIn("readme.txt", s["list"])
-        s = self.run_fw("n o n n o n n o n o s:list")
+        s = self.run_fw(SD + "n n o n n o n o s:list")
         self.assertNotIn("readme.txt", s["list"])
         self.assertIn("二进制.dat", s["list"])
-        s = self.run_fw("n o s:list")  # 重新挂载后仍然没有
+        s = self.run_fw(SD + "s:list")  # 重新挂载后仍然没有
         self.assertNotIn("readme.txt", s["list"])
 
     def test_no_card(self):
-        s = self.run_fw("x n o s:none n o s:still X n o s:ok")
+        s = self.run_fw("x n o o s:pulled0 n n o s:none n o s:still X n o s:ok")
+        self.assertIn("|TF Card|无卡或不可读", s["pulled0"])
         self.assertIn("没有检测到 SD 卡", s["none"])
         self.assertIn("没有检测到 SD 卡", s["still"])
         self.assertIn("readme.txt", s["ok"])
-        s = self.run_fw("n o x o s:pulled b s:menu")
+        s = self.run_fw(SD + "x o s:pulled b b b s:menu")
         self.assertIn("没有检测到 SD 卡", s["pulled"])
         self.assertIn("ICEPi OS", s["menu"])
 
@@ -327,13 +397,6 @@ class TestFirmware(FirmwareCase):
         s = self.run_fw("x n n o o s:nosd")
         self.assertIn("无卡或不可读", s["nosd"])
 
-    def selected_row(self, shot):
-        """选中行（白底）在屏上是第几行。"""
-        data = read(os.path.join(OUT, shot + ".ppm"))[-320*240*3:]
-        rows = [r for r in range(8) if data[((24 + r*24 + 2)*320 + 160)*3] > 200]
-        self.assertEqual(len(rows), 1)
-        return rows[0]
-
     def test_position_kept(self):
         """按下之后、从下一级返回之后，选中行仍在屏上原来的位置。"""
         # 硬件页滚到底，再往回两行：选中行在屏幕中间
@@ -341,9 +404,9 @@ class TestFirmware(FirmwareCase):
         self.assertEqual([self.selected_row(x) for x in ("a0", "a1", "a2")], [5, 5, 7])
         # 文件：进入目录再返回，看属性再返回，删除最后一个
         make_image({f"d{i:02}/{k:02}.txt": b"x" for i in range(12) for k in range(12)}, self.img)
-        s = self.run_fw("n o " + "n "*11 + "p "*4 + "s:b0 o " + "n "*11 + "p "*3 + "s:c0 o n o s:info b s:c1 "
+        s = self.run_fw(SD + "n "*11 + "p "*4 + "s:b0 o " + "n "*11 + "p "*3 + "s:c0 o n o s:info b s:c1 "
                         "n n n s:c2 o n n o n o s:c3 b s:b1")
-        self.assertIn("路径：/d07/08.txt", s["info"])
+        self.assertIn("路径：TF Card/d07/08.txt", s["info"])
         self.assertEqual([self.selected_row(x) for x in ("b0", "c0", "c1", "c2", "c3", "b1")], [3, 4, 4, 7, 7, 3])
         self.assertNotIn("11.txt", s["c3"])
         self.assertIn("|10.txt|", s["c3"])
@@ -374,7 +437,7 @@ class TestFirmware(FirmwareCase):
         self.assertEqual(set(self.flash_data(APP + 0x200000, 0x1000000)), {0xFF})
 
     def test_run_from_files(self):
-        self.run_fw("n o o o s:menu o n o")
+        self.run_fw(SD + "o o s:menu o n o")
         self.assertIn("REBOOT", self.out)
 
     def test_run_cancel(self):
@@ -452,8 +515,9 @@ class TestESP32(FirmwareCase):
         self.assertIn("已写入并校验", s["done"])
         self.assertEqual(read(self.esp), want)
         self.set_esp(AGENT)
-        s = self.run_fw("n o o n o s:act o n o s:done", FW_ESP=self.esp)
+        s = self.run_fw(SD + "o n o s:act o n o s:done b b b b s:addr", FW_ESP=self.esp)
         self.assertIn("烧录到 ESP32-S3", s["act"])
+        self.assertIn("|ESP32-S3|Wi-Fi 未连接", s["addr"])  # 复位后重新连上
         self.assertIn("已写入并校验", s["done"])
         self.assertEqual(read(self.esp), want)
 
@@ -557,6 +621,205 @@ class TestESP32(FirmwareCase):
                     os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"esp{i}_{n}.ppm"))
 
 
+class TestFiles(FirmwareCase):
+    """文件管理的前两级，以及 Flash、SDRAM、ESP32-S3、网络主机的内容。"""
+    TIME = 1798513773  # 2026-12-29 03:09:33 UTC
+    WAIT = "s:x "*250
+
+    def setUp(self):
+        super().setUp()
+        self.esp = os.path.join(OUT, "esp.img")
+        self.net = os.path.join(OUT, "net")
+        write(self.esp, AGENT.ljust(ESP_SIZE, b"\xff"))
+        shutil.rmtree(self.net, ignore_errors=True)
+        pictures = os.path.join(self.net, "192.168.1.50", "files", "图片")
+        os.makedirs(pictures)
+        os.makedirs(os.path.join(self.net, "192.168.1.50", "denied"))
+        write(os.path.join(pictures, "a b.png"), b"x"*3000)
+        os.utime(os.path.join(pictures, "a b.png"), (0, self.TIME))
+
+    def run_net(self, script, **env):
+        return self.run_fw(script, **{"FW_ESP": self.esp, "FW_NET": self.net, "FW_TIME": str(self.TIME), **env})
+
+    def rows(self, screen):
+        cells = screen.split("|")[3:]
+        return dict(zip(cells[::2], cells[1::2]))
+
+    def test_board(self):
+        """没接 ESP32-S3：只有本机；不知道时间时显示 -。"""
+        s = self.run_fw("n o s:addr o s:store o s:flash o s:info b b n o s:sdram b b b s:menu")
+        self.assertEqual(s["addr"].split("|")[1:], ["文件管理", "按下：打开　K0：返回", "Icepi Zero", ""])
+        self.assertEqual(self.rows(s["store"]), {"Flash": "16 MB", "SDRAM": "32 MB", "TF Card": "64 MB"})
+        self.assertEqual(self.rows(s["flash"]), {"系统比特流": "2 MB -", "系统固件": "2 MB -", "程序区": "2 MB -",
+                                                 "系统设置": "64 KB -"})
+        self.assertIn("路径：Icepi Zero/Flash/系统比特流|大小：2097152 字节|更新：-|只读：是", s["info"])
+        self.assertEqual(self.rows(s["sdram"]), {"系统固件": "2 MB -", "屏幕画面": "150 KB -", "空闲": "29 MB -"})
+        self.assertIn("ICEPi OS", s["menu"])
+
+    def test_network(self):
+        s = self.run_net("n o s:addr n o s:esp o s:parts b b n o s:shares n o s:uno o s:pic o s:act n o s:info b b s:up b b s:addr2")
+        self.assertEqual(self.rows(s["addr"]), {"Icepi Zero": "", "ESP32-S3": "192.168.1.23", "NAS-BOX": "192.168.1.50"})
+        self.assertEqual(self.rows(s["esp"]), {"Flash": ""})
+        self.assertEqual(self.rows(s["parts"]), {"nvs": "20 KB -", "app0": "1 MB 26-12-29"})
+        self.assertIn("|NAS-BOX|", s["shares"])
+        self.assertEqual(list(self.rows(s["shares"])), ["denied", "files"])
+        self.assertIn("|NAS-BOX/files/图片|", s["pic"])
+        self.assertEqual(self.rows(s["pic"]), {"a b.png": "2 KB 26-12-29"})
+        self.assertEqual(list(self.rows(s["act"])), ["查看图像", "属性"])  # 网络上的文件只能看
+        self.assertIn("NAS-BOX/files/图片/a b.png", s["info"].replace("|路径：", ""))
+        self.assertIn("更新：2026-12-29 03:09", s["info"])
+        self.assertIn("|NAS-BOX/files|", s["up"])
+        self.assertEqual(self.rows(s["addr2"]), self.rows(s["addr"]))
+
+    def test_long_names(self):
+        """只有末尾不同的长名称要分得清，不超出宽度。"""
+        d = os.path.join(self.net, "192.168.1.50", "files", "图片")
+        for name in ("ov9281-20261228-190933-3503.png", "ov9281-20261228-190935-3630.png", "一二三四五六七八九十甲乙丙丁.txt"):
+            write(os.path.join(d, name), b"")
+        s = self.run_net("n o n n o n o o s:pic")
+        self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+        names = list(self.rows(s["pic"]))
+        self.assertIn("一二三四五六…乙丙丁.txt", names)
+        self.assertTrue(any(n.endswith("-3503.png") for n in names) and any(n.endswith("-3630.png") for n in names), names)
+
+    def screen(self, shot):
+        return read(os.path.join(OUT, shot + ".ppm"))[-320*240*3:]
+
+    def test_images(self):
+        """各种 PNG 都与 Python 算出的画面逐像素一致；看完选中行不动。"""
+        kinds = [(50, 40, dict(color=c, depth=d, interlace=i)) for c, depths in
+                 {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}.items() for d in depths for i in (0, 1)]
+        kinds += [(700, 300, dict(color=0)), (300, 700, dict(interlace=1)), (321, 240, {}), (1, 500, {}), (3, 2, dict(interlace=1)),
+                  (100, 90, dict(level=0)), (100, 90, dict(strategy=zlib.Z_FIXED)), (100, 90, dict(strategy=zlib.Z_HUFFMAN_ONLY))]
+        files, want = {}, []
+        for i, (w, h, k) in enumerate(kinds):
+            files[f"{i:02}.png"], pixels = make_png(w, h, **k)
+            want.append(on_screen(w, h, pixels))
+        make_image(files, self.img)
+        self.run_fw(SD + "".join(f"o o i s:i{i} b n " for i in range(len(kinds))) + "s:list")
+        for i, k in enumerate(kinds):
+            self.assertEqual(self.screen(f"i{i}"), want[i], k)
+        self.assertEqual(self.selected_row("list"), 7)
+
+    def test_network_view(self):
+        """网络上的图像和文本；中断、取消之后还能继续用。"""
+        d = os.path.join(self.net, "192.168.1.50", "files", "图片")
+        png, pixels = make_png(640, 400, color=0)
+        write(os.path.join(d, "a b.png"), png)
+        write(os.path.join(d, "b.md"), "# 标题\n正文".encode())
+        write(os.path.join(d, "c.txt"), b"0123456789\n"*10000)
+        write(os.path.join(d, "d.png"), png[:5000])
+        enter = "n o n n o n o o "
+        s = self.run_net(enter + "o o i s:png b n o o s:md b n o o s:long " + "n "*30 + "s:scroll b n o o i s:bad b s:list")
+        self.assertEqual(self.screen("png"), on_screen(640, 400, pixels))
+        self.assertIn("|b.md|", s["md"])
+        self.assertIn("|# 标题|正文", s["md"])
+        self.assertIn("|0123456789|", s["long"])
+        self.assertIn("READ 65536", self.out)
+        self.assertIn("文件已损坏", s["bad"].replace("|", ""))
+        self.assertEqual(list(self.rows(s["list"])), ["a b.png", "b.md", "c.txt", "d.png"])
+        s = self.run_net(enter + "o o t:请检查 s:cut b s:list", FW_NET_CUT="3000")
+        self.assertIn("请检查网络", s["cut"])
+        self.assertIn("|b.md|", s["list"])
+
+    def test_view_card(self):
+        """卡上的 PNG：先列“查看图像”，仍可删除；看到一半拔卡说明原因。"""
+        png, _ = make_png(640, 400, seed=2)
+        make_image({"a.PNG": png, "b.png": b"hello"}, self.img)
+        s = self.run_fw(SD + "o s:act b n o o i s:bad b p o f:200 o i s:pulled")
+        self.assertEqual(list(self.rows(s["act"])), ["查看图像", "属性", "删除"])
+        self.assertIn("不是 PNG 图像", s["bad"])
+        self.assertIn("请检查 SD 卡", s["pulled"])
+
+    def test_damaged_png(self):
+        """改坏的 PNG：不能越界或卡住（由 ASan 和超时发现）。"""
+        exe = os.path.join(OUT, "png_fuzz")
+        subprocess.run(["cc", "-g", "-O1", "-Wall", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", FW,
+                        os.path.join(HERE, "png_fuzz.c"), os.path.join(FW, "png.c"), "-o", exe], check=True)
+        for i, k in enumerate((dict(color=0), dict(color=3, depth=4, interlace=1), dict(color=6, depth=16), dict(strategy=zlib.Z_FIXED))):
+            path = os.path.join(OUT, "fuzz.png")
+            write(path, make_png(60, 50, **k)[0])
+            r = subprocess.run([exe, path, "1500", str(i)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            self.assertRegex(r.stdout, r"原样 0")
+
+    def test_network_errors(self):
+        """要密码的说明原因并留在原来的列表；主机关机则回到地址列表；拔掉 ESP32-S3 后它们都消失。"""
+        s = self.run_net("n o n n o o s:denied b s:shares b s:addr u " + self.WAIT + "s:gone")
+        self.assertIn("要用户名和密码", s["denied"])
+        self.assertEqual(list(self.rows(s["shares"])), ["denied", "files"])
+        self.assertEqual(list(self.rows(s["gone"])), ["Icepi Zero"])
+        s = self.run_net("n o n n o s:x u o s:off b s:addr")
+        self.assertIn("请检查网络", s["off"])
+        self.assertEqual(list(self.rows(s["addr"])), ["Icepi Zero"])
+
+    def test_old_agent(self):
+        write(self.esp, esp_merged(300000, 1, b"icepi-agent 3 1.0.0\0").ljust(ESP_SIZE, b"\xff"))
+        s = self.run_net("n o s:addr n o s:why")
+        self.assertEqual(self.rows(s["addr"]), {"Icepi Zero": "", "ESP32-S3": "要更新配套程序"})
+        self.assertIn("系统镜像", s["why"])
+
+    def test_dates(self):
+        """Unix 时间换成日期，与 Python 的结果对比；时区可以设置。"""
+        import calendar
+        import datetime
+        share = os.path.join(self.net, "192.168.1.50", "files")
+        shutil.rmtree(share)
+        os.makedirs(share)
+        dates = [(1981, 1, 1), (1984, 2, 29), (1999, 12, 31), (2000, 2, 29), (2000, 3, 1), (2026, 12, 31), (2028, 12, 31), (2099, 12, 31)]
+        for d in dates:
+            path = os.path.join(share, "%d-%d-%d" % d)
+            write(path, b"")
+            t = calendar.timegm((*d, 23, 59, 0))
+            os.utime(path, (t, t))
+        s = self.run_net("n o n n o n o s:list")
+        self.assertEqual(self.rows(s["list"]), {"%d-%d-%d" % d: "0 B " + datetime.date(*d).strftime("%y-%m-%d") for d in dates})
+        # UTC+0:30 时都到了第二天；断电后还在
+        s = self.run_net("o n n n n n o s:zones n o s:zone b n o n n o n o s:list")
+        self.assertIn("|UTC+0:00|", s["zones"])
+        self.assertIn("|时区|UTC+0:30|", s["zone"])
+        want = {"%d-%d-%d" % d: "0 B " + (datetime.date(*d) + datetime.timedelta(1)).strftime("%y-%m-%d") for d in dates}
+        self.assertEqual(self.rows(s["list"]), want)
+        s = self.run_net("n o n n o n o s:list")
+        self.assertEqual(self.rows(s["list"]), want)
+        s = self.run_net("o n n n n n o " + "p "*60 + "o s:zone b")
+        self.assertIn("|时区|UTC-12:00|", s["zone"])
+
+    def test_updated(self):
+        """写过的区和文件带上时间。"""
+        shutil.copy(os.path.join(OUT, "esp_sd.img"), self.img)
+        s = self.run_net("n n o n n o n n n n n n o s:x b b b p o o n n o o s:esp32")
+        self.assertIn("|backup-1.bin|1 MB 26-12-29", s["esp32"])
+        shutil.copy(os.path.join(OUT, "base.img"), self.img)
+        self.run_net("p o n o n o s:x")
+        s = self.run_net("n o o o s:flash")
+        self.assertEqual(self.rows(s["flash"]), {"系统比特流": "2 MB -", "系统固件": "2 MB -", "程序区": "2 MB 26-12-29",
+                                                 "系统设置": "64 KB 26-12-29"})
+        self.run_fw("o n n n n n n o n o b")  # 恢复默认不改这些记录
+        s = self.run_net("n o o o s:flash")
+        self.assertEqual(self.rows(s["flash"])["程序区"], "2 MB 26-12-29")
+
+    def test_all_languages(self):
+        for i in range(1, 14):
+            with self.subTest(i):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                self.run_fw("o o " + "n "*i + "o b")
+                s = self.run_net("n o s:naddr n n o s:nshares o s:ndenied b n o s:nuno o s:npic o s:nact o i s:nbad b o n o s:ninfo")
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                self.assertIn("|NAS-BOX|192.168.1.50", s["naddr"])
+                s.update(self.run_net("n o n n o s:x u o s:noff"))
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                write(self.esp, esp_merged(300000, 1, b"icepi-agent 3 1.0.0\0").ljust(ESP_SIZE, b"\xff"))
+                s.update(self.run_net("n o s:nold n o s:nwhy"))
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                write(self.esp, AGENT.ljust(ESP_SIZE, b"\xff"))
+                s.update(self.run_fw("n o s:nowifi", FW_ESP=self.esp))
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                for n in s:
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"esp{i}_{n}.ppm"))
+
+
 class TestOTA(FirmwareCase):
     """系统镜像：从（模拟的）GitHub 下载，更新 Icepi Zero 和 ESP32-S3。"""
     ENTER = "p o o "
@@ -572,7 +835,7 @@ class TestOTA(FirmwareCase):
         self.bit = b"\xff" + bit[bit.index(b"\xff\xff\xbd\xb3"):]
         self.fw  = fw
         self.files = {"icepi-zero-1.1.0.img": mkrelease.make_image("1.1.0", bit, fw),
-                      "esp32-s3-1.1.0.bin": esp_merged(280000, 9, b"icepi-agent 2 1.1.0\0")}
+                      "esp32-s3-1.1.0.bin": esp_merged(280000, 9, b"icepi-agent 4 1.1.0\0")}
         self.publish()
 
     def publish(self, version="1.1.0"):
@@ -593,7 +856,7 @@ class TestOTA(FirmwareCase):
         self.assertIn("已是最新：1.1.0 版", s["again"])
         self.assertEqual(re.findall("^GET (.*)", self.out, re.M),
                          ["manifest.txt", "icepi-zero-1.1.0.img", "esp32-s3-1.1.0.bin", "manifest.txt"])
-        self.files["esp32-s3-1.1.0.bin"] = esp_merged(280000, 10, b"icepi-agent 2 1.1.0\0")
+        self.files["esp32-s3-1.1.0.bin"] = esp_merged(280000, 10, b"icepi-agent 4 1.1.0\0")
         self.publish()
         self.run_ota(self.JOIN + "t:已下载 s:x")
         self.assertEqual(re.findall("^GET (.*)", self.out, re.M), ["manifest.txt", "esp32-s3-1.1.0.bin"])

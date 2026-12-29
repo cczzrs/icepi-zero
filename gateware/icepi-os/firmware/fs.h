@@ -11,19 +11,24 @@
 #define IMAGES       "*"
 
 struct entry {
-	char    name[FF_LFN_BUF + 1];
-	FSIZE_t size;
-	bool    dir;
+	char     name[FF_LFN_BUF + 1];
+	uint64_t size;
+	uint32_t time; /* 最后更新时间，FAT 格式，见 clock.h；0 表示不知道 */
+	bool     dir, readonly;
 };
 
-extern struct entry *dir_list[DIR_MAX]; /* 已排序：目录在前，再按名称 */
+extern struct entry *dir_list[DIR_MAX];
+
+/* 列表的第 n 项，由调用者填写；填好后 dir_sort 把它排到前 n 项里：目录在前，再按名称 */
+struct entry *dir_item(int n);
+void          dir_sort(int n);
 
 bool fs_try_mount(void); /* 重新初始化卡并挂载，不提示 */
 
 /* 同上；失败时显示原因，由用户选择重试或返回 false */
 bool fs_mount(void);
 
-/* 读目录到 dir_list，返回项数，出错返回 -1。ext：只要这种扩展名的文件（如 ".bit"），NULL 不限，IMAGES 是 .img 和 .bin。
+/* 读目录到 dir_list 并排序，返回项数，出错返回 -1。ext：只要这种扩展名的文件（如 ".bit"），NULL 不限，IMAGES 是 .img 和 .bin。
  * 跳过隐藏项和以 . 开头的项（macOS 会产生 ._ 文件） */
 int  dir_read(const char *path, const char *ext, bool *truncated);
 bool has_ext(const char *name, const char *ext); /* 不分大小写 */

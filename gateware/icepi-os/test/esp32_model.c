@@ -1,8 +1,9 @@
 /* 接在 2 号 USB 口上的 ESP32-S3：USB 设备、芯片自带的下载程序、配套程序。
  *
  * 环境变量 FW_ESP=文件：接上设备，文件是它的 1 MB Flash（结束时写回）；
- *   Flash 里有 "icepi-agent 2 1.0.0" 这样的字样时，正常启动后运行配套程序，否则不应答。
+ *   Flash 里有 "icepi-agent 4 1.0.0" 这样的字样时，正常启动后运行配套程序，否则不应答。
  * FW_RELEASE=目录：@get 从这里取文件，代替 GitHub；FW_RELEASE_CUT=N 每个文件发到第 N 字节就断。
+ * FW_NET=目录：局域网里的共享主机，第一级是 IP，下面是共享名；名为 denied 的共享要密码。FW_TIME：@time 的应答。
  * FW_ESP_ID=vid:pid 换成别的 USB 设备；FW_ESP_ERRORS=N 每 N 次传输出一次错。
  * FW_USB1=full 或 low：1 号口上另有一个全速或低速设备。脚本里的 U 插上或拔掉它。
  */
@@ -10,6 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #include "esp32.h"
 #include "hal.h"
@@ -268,7 +271,7 @@ static void rom_byte(uint8_t c)
 
 /* ---------------------------------------------------------------- 配套程序 */
 
-static char line[1024], wifi_name[80], pin_mode[49];
+static char line[1200], wifi_name[80], pin_mode[49];
 static int  line_len, echo_left;
 
 static void say(const char *fmt, ...)
@@ -280,6 +283,39 @@ static void say(const char *fmt, ...)
 	va_end(ap);
 	queue(s, strlen(s));
 	queue("\r\n", 2);
+}
+
+static void say_hex(const char *head, const char *name)
+{
+	char hex[600] = "";
+	for (; *name; name++)
+		snprintf(hex + strlen(hex), 3, "%02x", (uint8_t)*name);
+	say("%s %s", head, hex);
+}
+
+static bool list_net(const char *path, bool hosts)
+{
+	struct dirent *d;
+	char           text[1400], head[64];
+	struct stat    st;
+	DIR           *dir = opendir(path);
+
+	if (!dir)
+		return false;
+	while ((d = readdir(dir))) {
+		if (d->d_name[0] == '.')
+			continue;
+		snprintf(text, sizeof(text), "%s/%s", path, d->d_name);
+		stat(text, &st);
+		if (hosts)
+			snprintf(head, sizeof(head), "@host %s", d->d_name);
+		else
+			snprintf(head, sizeof(head), "@entry %d %d %lld %lld", S_ISDIR(st.st_mode), !(st.st_mode & 0200),
+			         S_ISDIR(st.st_mode) ? 0LL : (long long)st.st_size, (long long)st.st_mtime);
+		say_hex(head, hosts ? "NAS-BOX" : d->d_name);
+	}
+	closedir(dir);
+	return true;
 }
 
 static void agent_command(void)
@@ -299,6 +335,44 @@ static void agent_command(void)
 	} else if (sscanf(line, "@join %79s %139s", name, pass) >= 1) {
 		if (!strcmp(name, "47756573742031") || !strcmp(pass, "61416120")) /* aAa 加空格 */
 			strcpy(wifi_name, name);
+	} else if (!strcmp(line, "@time")) {
+		say("@time %s", getenv("FW_TIME") ? getenv("FW_TIME") : "0");
+	} else if (!strcmp(line, "@hosts")) {
+		say("@hosts %d %s", *wifi_name != 0 || getenv("FW_NET"), "192.168.1.23");
+		if (getenv("FW_NET"))
+			list_net(getenv("FW_NET"), true);
+	} else if (!strcmp(line, "@parts")) {
+		say("@entry 0 0 20480 0 6e7673"); /* nvs */
+		say("@entry 0 0 1310720 1798513773 61707030"); /* app0 */
+	} else if (!strncmp(line, "@ls ", 4)) {
+		char path[1400], *hex = strchr(line + 4, ' ');
+		int  n = snprintf(path, sizeof(path), "%s/%.*s/", getenv("FW_NET"), (int)(hex - line - 4), line + 4);
+		for (unsigned v; sscanf(++hex, "%2x", &v) == 1; hex++)
+			path[n++] = v;
+		path[n] = 0;
+		if (strstr(path, "denied") || !list_net(path, false)) {
+			say(strstr(path, "denied") ? "@err denied" : "@err connect");
+			return;
+		}
+	} else if (!strncmp(line, "@read ", 6)) { /* FW_NET_CUT=N：发到第 N 字节就断 */
+		static uint8_t body[1 << 20];
+		char           path[1400], *hex = strchr(line + 6, ' ');
+		int            n    = snprintf(path, sizeof(path), "%s/%.*s/", getenv("FW_NET"), (int)(hex - line - 6), line + 6);
+		FILE          *f;
+		for (unsigned v; *++hex != ' ' && sscanf(hex, "%2x", &v) == 1; hex++)
+			path[n++] = v;
+		path[n] = 0;
+		if (!(f = fopen(path, "rb"))) {
+			say("@err missing");
+			return;
+		}
+		n = fread(body, 1, strtoul(hex, NULL, 10) < sizeof(body) ? strtoul(hex, NULL, 10) : sizeof(body), f);
+		fclose(f);
+		printf("READ %d\n", n);
+		say("@size %d", n);
+		queue(body, getenv("FW_NET_CUT") ? atoi(getenv("FW_NET_CUT")) : n);
+		if (getenv("FW_NET_CUT"))
+			return;
 	} else if (!strcmp(line, "@leave")) {
 		wifi_name[0] = 0;
 	} else if (!strcmp(line, "@pins")) {
@@ -453,8 +527,11 @@ void hal_usb_ctrl(int which, bool s, bool reset)
 	}
 }
 
+extern void hal_host_busy(void);
+
 int hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68])
 {
+	hal_host_busy();
 	uint32_t v = token >> 8 & 0x7FF, crc = 0x1F;
 	int      ep = v >> 7, pid_ = token & 0xFF, len = n - 3;
 	bool     drop = errors && ++transfers % errors == 0, toggle;

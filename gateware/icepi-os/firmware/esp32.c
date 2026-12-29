@@ -2,8 +2,10 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "clock.h"
 #include "hal.h"
 #include "usbhost.h"
 
@@ -274,7 +276,7 @@ void rom_finish(void)
 
 bool agent_send(const char *fmt, ...)
 {
-	char    buf[256] = "\n@"; /* 先结束可能留下的半行 */
+	char    buf[1200] = "\n@"; /* 先结束可能留下的半行 */
 	va_list ap;
 	int     n;
 
@@ -309,12 +311,23 @@ bool agent_line(char *buf, int size, uint32_t timeout_ms, bool *ok)
 		*ok = !strcmp(buf, "ok");
 		return !*ok && strncmp(buf, "err", 3);
 	}
+	buf[0] = 0;
 	return false;
 }
 
 int agent_byte(void)
 {
 	return get(0, 0);
+}
+
+void agent_abort(void)
+{
+	uint32_t t0 = hal_ms();
+
+	usb_write("\n", 1, 200);
+	while (hal_ms() - t0 < 500)
+		if (agent_byte() >= 0)
+			t0 = hal_ms();
 }
 
 bool agent_do(uint32_t timeout_ms)
@@ -325,6 +338,23 @@ bool agent_do(uint32_t timeout_ms)
 	while (agent_line(line, sizeof(line), timeout_ms, &ok))
 		;
 	return ok;
+}
+
+void to_hex(const char *s, char *out)
+{
+	if (!*s)
+		*out++ = '-';
+	for (; *s; s++)
+		out += snprintf(out, 3, "%02x", (uint8_t)*s);
+	*out = 0;
+}
+
+void from_hex(const char *s, char *out, int size)
+{
+	unsigned v;
+	for (; size > 1 && sscanf(s, "%2x", &v) == 1 && s[1]; s += 2, size--)
+		*out++ = v;
+	*out = 0;
 }
 
 char agent_release[16];
@@ -343,6 +373,10 @@ int agent_version(uint32_t timeout_ms)
 		while (agent_line(line, sizeof(line), 200, &ok))
 			sscanf(line, "id icepi-agent %d %15s", &version, agent_release);
 	} while (!version && hal_ms() - t0 < timeout_ms);
+	if (version >= AGENT_FILES && agent_send("time"))
+		while (agent_line(line, sizeof(line), 500, &ok))
+			if (!strncmp(line, "time ", 5))
+				clock_set(strtoul(line + 5, NULL, 10));
 	return version;
 }
 

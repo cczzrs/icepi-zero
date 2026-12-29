@@ -110,6 +110,21 @@ void hal_leds(int mask)
 	leds_out_write(mask);
 }
 
+#if SRAM_SIZE != HAL_FAST_SIZE
+#error "片上内存的大小与 hal.h 不一致"
+#endif
+
+uint8_t *hal_fast(void)
+{
+	return (uint8_t *)SRAM_BASE; /* 只有 BIOS 用它；固件的栈在 SDRAM */
+}
+
+uint32_t hal_ram_used(void)
+{
+	extern char _ebss[]; /* 见 linker.ld */
+	return (uint32_t)_ebss - MAIN_RAM_BASE;
+}
+
 /* ---------------------------------------------------------------- Flash */
 
 const uint8_t *hal_flash(uint32_t addr)

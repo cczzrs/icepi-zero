@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "clock.h"
 #include "fs.h"
 #include "hal.h"
 #include "lang.h"
@@ -16,9 +17,12 @@
  *   电脑 → 每帧最多 4096 字节内容 + 4 字节 CRC32（小端）
  *   板   → 'K' 收下，'R' 请重发，或 "ERR 原因\n"
  *   板   → 最后一帧之后："DONE\n" 或 "ERR 原因\n"
+ *
+ * 每次发命令前，电脑先发一行 "ICEPI-TIME 校验 Unix时间\n"，没有应答；文件的更新时间靠它。
  * 先写到 .part 临时文件，读回校验通过才改名，中途出错不影响原有文件。 */
 
 #define CMD       "ICEPI-PUT "
+#define CMD_TIME  "ICEPI-TIME "
 #define FRAME     4096
 #define TIMEOUT   2000 /* 帧内两个字节的最大间隔，毫秒 */
 #define RETRIES   5
@@ -183,15 +187,22 @@ static const char *put(char *path, uint32_t size, uint32_t crc, bool overwrite)
 	return error;
 }
 
+/* 命令名后面是校验和参数。返回参数，校验不对返回 NULL */
+static char *arguments(char *p)
+{
+	uint32_t crc = strtoul(p, &p, 16);
+
+	return *p++ == ' ' && crc32(0, (const uint8_t *)p, strlen(p)) == crc ? p : NULL;
+}
+
 static bool command(char *line)
 {
-	char         *p = line + strlen(CMD), *path;
+	char         *p = arguments(line + strlen(CMD)), *path;
 	uint32_t      size, crc;
 	bool          overwrite;
 	const char   *error;
 
-	crc = strtoul(p, &p, 16);
-	if (*p++ != ' ' || crc32(0, (const uint8_t *)p, strlen(p)) != crc)
+	if (!p)
 		return false;
 
 	size      = strtoul(p, &p, 10);
@@ -232,6 +243,10 @@ bool usb_poll(void)
 		line[c] = 0;
 		if (!strncmp(line, CMD, strlen(CMD)))
 			return command(line);
+		if (!strncmp(line, CMD_TIME, strlen(CMD_TIME))) {
+			const char *p = arguments(line + strlen(CMD_TIME));
+			clock_set(p ? strtoul(p, NULL, 10) : 0);
+		}
 	}
 	return false;
 }

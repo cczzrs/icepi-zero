@@ -80,13 +80,14 @@ class TestUSB(unittest.TestCase):
 
     def test_put(self):
         bit, txt = os.urandom(99361), "中文内容\n".encode()*3
-        self.start("w:3 p o s:list b n n o s:root")
+        self.start("w:3 p o s:list b " + test_fw.SD.replace("n", "n n", 1) + "s:root o s:bit")
         code, out = self.tool(self.file("新程序.bit", bit), self.file("笔记.txt", txt), self.file("空.txt", b""))
         self.assertEqual(code, 0, out)
         s = self.finish()
         self.assertIn("新程序.bit", s["list"])
         self.assertNotIn(".part", s["list"] + s["root"])
-        self.assertIn("笔记.txt", s["root"])
+        self.assertRegex(s["root"], r"笔记.txt\|39 B " + time.strftime("%y-%m-", time.gmtime()))  # 时间来自电脑
+        self.assertRegex(s["bit"], r"old.bit\|5 KB -\|新程序.bit\|97 KB " + time.strftime("%y-%m-", time.gmtime()))
         for path, self.expect in (("/bit/新程序.bit", bit), ("/笔记.txt", txt), ("/空.txt", b""),
                                   ("/bit/old.bit", OLD), ("/说明.txt", b"keep")):
             self.assertTrue(self.card(path), path)

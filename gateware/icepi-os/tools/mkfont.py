@@ -213,7 +213,7 @@ def main():
     # ---- 界面文字
     with open(os.path.join(ROOT, "tools", "strings.json")) as f:
         strings = json.load(f)
-    fmt = lambda s: re.findall(r"%[-0-9]*l?[a-z%]", s)
+    fmt = lambda s: re.findall(r"%[-0-9]*l*[a-z%]", s)
     for key, tr in strings.items():
         assert set(tr) == {c for c, _ in LANGS[1:]}, f"语言不全：{key}"
         for lang, text in tr.items():

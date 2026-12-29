@@ -57,11 +57,12 @@ export OS_VERSION := $(shell cat VERSION)
 release: build agent
 	$(PY) tools/mkrelease.py $(OS_VERSION) $(BIT) $(FBI) build/icepi-agent.bin build/release
 
-# 模块仿真、固件在电脑端运行、USB 传文件、整机仿真；共约 1.5 分钟
+# 模块仿真、固件在电脑端运行、USB 传文件、整机仿真；共约 2.5 分钟
 test: build
 	$(PY) test/test_hw.py
 	$(PY) test/test_fw.py
 	$(PY) test/test_usb.py
+	$(PY) test/test_smb.py
 	$(PY) test/test_sim.py
 
 clean:

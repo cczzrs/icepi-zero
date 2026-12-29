@@ -52,25 +52,6 @@ static void failed(void)
 	ui_text(TITLE, T("ESP32-S3 没有应答。"));
 }
 
-/* ---------------------------------------------------------------- 十六进制文字 */
-
-static void to_hex(const char *s, char *out)
-{
-	if (!*s)
-		*out++ = '-';
-	for (; *s; s++)
-		out += snprintf(out, 3, "%02x", (uint8_t)*s);
-	*out = 0;
-}
-
-static void from_hex(const char *s, char *out, int size)
-{
-	unsigned v;
-	for (; size > 1 && sscanf(s, "%2x", &v) == 1 && s[1]; s += 2, size--)
-		*out++ = v;
-	*out = 0;
-}
-
 /* ---------------------------------------------------------------- Wi-Fi */
 
 #define SSID_MAX 33

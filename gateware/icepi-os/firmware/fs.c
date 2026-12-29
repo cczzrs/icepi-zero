@@ -77,6 +77,9 @@ bool fs_mount(void)
 
 /* ---------------------------------------------------------------- 目录 */
 
+/* 1.0.1 版以前没有时钟，写的文件都是 2026-01-01 00:00 */
+#define NO_TIME ((46u << 9 | 1 << 5 | 1) << 16)
+
 static struct entry pool[DIR_MAX];
 struct entry       *dir_list[DIR_MAX];
 
@@ -94,6 +97,22 @@ static int compare(const struct entry *a, const struct entry *b)
 	while (*p && lower(*p) == lower(*q))
 		p++, q++;
 	return lower(*p) - lower(*q);
+}
+
+struct entry *dir_item(int n)
+{
+	dir_list[n] = &pool[n];
+	memset(&pool[n], 0, sizeof(pool[n]));
+	return &pool[n];
+}
+
+void dir_sort(int n)
+{
+	struct entry *e = dir_list[n];
+
+	for (; n > 0 && compare(e, dir_list[n - 1]) < 0; n--)
+		dir_list[n] = dir_list[n - 1];
+	dir_list[n] = e;
 }
 
 bool has_ext(const char *name, const char *ext)
@@ -130,7 +149,6 @@ int dir_read(const char *path, const char *ext, bool *truncated)
 		return -1;
 	while ((r = f_readdir(&dir, &info)) == FR_OK && info.fname[0]) {
 		struct entry *e;
-		int           i;
 
 		if (info.fname[0] == '.' || (info.fattrib & (AM_HID | AM_SYS)))
 			continue;
@@ -141,13 +159,15 @@ int dir_read(const char *path, const char *ext, bool *truncated)
 			*truncated = true;
 			break;
 		}
-		e = &pool[n];
+		e = dir_item(n);
 		strcpy(e->name, info.fname);
-		e->size = info.fsize;
-		e->dir  = info.fattrib & AM_DIR;
-		for (i = n++; i > 0 && compare(e, dir_list[i - 1]) < 0; i--)
-			dir_list[i] = dir_list[i - 1];
-		dir_list[i] = e;
+		e->size     = info.fsize;
+		e->time     = (uint32_t)info.fdate << 16 | info.ftime;
+		e->dir      = info.fattrib & AM_DIR;
+		e->readonly = info.fattrib & AM_RDO;
+		if (e->time == NO_TIME)
+			e->time = 0;
+		dir_sort(n++);
 	}
 	f_closedir(&dir);
 	return r == FR_OK ? n : -1;

@@ -11,6 +11,7 @@
  *   c          下一次写 Flash 悄悄写错一位
  *   e u U      ESP32 悄悄写错一位；拔掉 ESP32；插拔 1 号口上的设备（见 esp32_model.c）
  *   t:文字     等到屏幕上出现这段文字（不能含空格）
+ *   i          等到不再读卡、读 USB（图像显示完）
  *   w:N        等电脑传完 N 个文件（成功或失败都算）
  *
  * 环境变量 FW_UART=端口：把 USB 串口接到本机 TCP 端口，此时用真实时间。
@@ -45,6 +46,7 @@ static long     fail_after = -1;
 static uint8_t  flash[16 << 20];
 static char    *flash_path, *script;
 static bool     corrupt;
+static int      quiet; /* 上次读卡或读 USB 之后，查了几次旋钮 */
 static int      enc, keys;
 static uint32_t ms;
 static char     screen[65536];
@@ -112,6 +114,12 @@ static void snapshot(const char *name)
 	printf("SCREEN %s %s\n", name, screen);
 }
 
+uint8_t *hal_fast(void)
+{
+	static uint8_t ram[HAL_FAST_SIZE];
+	return ram;
+}
+uint32_t hal_ram_used(void) { return 3000000; }
 void hal_lcd_init(void) {}
 void hal_lcd_mode(bool rotate, bool invert) { printf("MODE %d %d\n", rotate, invert); }
 void hal_backlight(int percent) { printf("BACKLIGHT %d\n", percent); }
@@ -245,6 +253,8 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 			return enc;
 		}
 	}
+	if (script && script[0] == 'i' && ++quiet < 3000)
+		return enc;
 	t = strsep(&script, " ");
 	if (!t)
 		finish();
@@ -299,8 +309,11 @@ void hal_reboot(void) { printf("REBOOT\n"); }
 bool     hal_sd_init(void) { return card; }
 uint32_t hal_sd_sectors(void) { return sd_count; }
 
+void hal_host_busy(void) { quiet = 0; }
+
 bool hal_sd_read(uint8_t *buf, uint32_t sector, uint32_t count)
 {
+	hal_host_busy();
 	if (fail_after >= 0 && (fail_after -= count) < 0)
 		card = false;
 	return card && !fseeko(sd, (off_t)sector * 512, SEEK_SET) && fread(buf, 512, count, sd) == count;

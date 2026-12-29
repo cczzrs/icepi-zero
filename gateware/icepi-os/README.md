@@ -9,8 +9,8 @@ LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，界面支持 14 种�
 
 | 应用 | 功能 |
 |---|---|
-| 系统设置 | 语言、亮度、旋转 180°、反色、旋钮反向、恢复默认、关于；存 Flash |
-| 文件管理 | 浏览 microSD 卡（FAT32）、看属性、看 UTF-8 文本（前 64 KB）、删除文件、运行 `.bit`、把 `.bin` 烧录到 ESP32-S3 |
+| 系统设置 | 语言、亮度、旋转 180°、反色、旋钮反向、时区、恢复默认、关于；存 Flash |
+| 文件管理 | 依次选地址（Icepi Zero、ESP32-S3、局域网主机）、存储位置、内容，列出名称、大小、最后更新日期，见下面的“文件管理” |
 | 硬件资源 | 设备列表，选中看详情：Icepi Zero（主频、内存、SD 卡、FPGA 资源、LED 测试）、显示屏和旋钮、ESP32-S3（烧录、Wi-Fi、引脚、串口）；USB 口上接了别的设备会自动多一行 |
 | 自定义程序 | 列出 SD 卡 `/bit/` 里的 `.bit`，选中后写入 Flash 程序区并重启进入；“系统镜像”：从 GitHub 下载最新发布版，更新 Icepi Zero 和 ESP32-S3 |
 
@@ -48,6 +48,29 @@ PROGRAMN 对干扰很敏感。本系统运行时，38 脚一直主动输出高�
 
 不焊飞线，其他功能不受影响。
 
+## 文件管理
+
+| 第一级：地址 | 第二级：存储位置 | 第三级：内容 |
+|---|---|---|
+| Icepi Zero | Flash、SDRAM | 各分区、内存里的各部分，只能看 |
+| | TF Card（microSD 卡，FAT32） | 目录和文件：看图像、看文本、看属性、删除、运行 `.bit`、把 `.bin` 烧录到 ESP32-S3 |
+| ESP32-S3 | Flash | 分区表里的各分区，只能看 |
+| 局域网主机，名字在前、IP 在后 | 共享名 | 目录和文件：看图像、看文本、看属性；不能改动 |
+
+后两种要接着 ESP32-S3，它的配套程序要 4 版以上（1.2.0 起的发布版）。
+
+- **局域网主机**自动出现，不用输入地址：主机要开着文件共享（SMB），并在网上广播自己（mDNS；Linux 上是 Samba 加 Avahi）。
+  刚进来时要等几秒。只能打开不用密码的共享。
+- 每行右边是大小和更新日期（年-月-日），按下看属性，里面有完整路径和时分。没有记录的显示“-”。Flash 分区的大小是整个分区的大小。
+- **图像**只支持 PNG，各种颜色类型、位深和隔行都行，最宽 16384 点。缩小到放得下整屏，不放大；透明部分是黑底。
+  边读边显示，按 K0 可以中途退出。实测 1280×800 的灰度图（640 KB）：从 TF 卡约 5 秒，从网络约 10 秒，主要看 Wi-Fi 快慢。
+- **文本**按 UTF-8 显示前 64 KB，不限扩展名；`.md` 显示原文，不排版。
+- 隐藏的和以 . 开头的不列；一个目录最多列 512 项。
+
+板上没有时钟。时间来自 ESP32-S3（联网后向 `pool.ntp.org`、`ntp.aliyun.com` 对时），或者 `make put` 时来自电脑，断电就没了；
+不知道时间时写的文件，日期显示“-”。Flash 分区的更新时间由系统在写入时记下，用 `make install` 写入的没有记录。
+**先在“系统设置”里设好时区**，默认是 UTC+0:00；夏令时要自己改。SD 卡上的日期是写入时的当地时间，改时区后不变。
+
 ## ESP32-S3
 
 用数据线把 ESP32-S3 自带的 USB 口（不是经 CH340 等芯片的串口）接到本板标 1 或 2 的 USB-C 口，两个口都行。
@@ -70,6 +93,7 @@ PROGRAMN 对干扰很敏感。本系统运行时，38 脚一直主动输出高�
 
 配套程序的源码在 `esp32/`。先 `make agent`（需要 PlatformIO），再 `make put FILES=build/icepi-agent.bin`，
 然后在“烧录程序”里选它。**它会覆盖 ESP32-S3 现有的程序，要保留就先备份。**
+列网络共享的代码是 `esp32/src/smb.cpp`，只做匿名登录、列目录和读文件，不写任何东西。
 Wi-Fi 的名称和密码存在 ESP32-S3 里，上电自动重连；备份文件里也会带着它们。
 
 引脚控制不开放 19、20（USB）和 26～37（Flash、PSRAM）。没设置过的引脚保持原样，重启后全部恢复原样。
@@ -125,7 +149,7 @@ pip install meson ninja pyserial
   每帧和整个文件都有 CRC，先写 `.part` 临时文件，读回校验通过才改名；100 KB 约 3 秒
 - `make agent`：编译 ESP32-S3 的配套程序，得到 `build/icepi-agent.bin`
 - `make release`：打包发布用的系统镜像，放在 `build/release/`
-- `make test`：模块仿真、固件在电脑端运行、USB 传文件、整机仿真；截图在 `build/host`、`build/sim/run`
+- `make test`：模块仿真、固件在电脑端运行、USB 传文件、列网络共享、整机仿真；截图在 `build/host`、`build/sim/run`
 
 试切换用的小程序在 `examples/`：`alternate`（单双号灯交替）、`breathe`（一起渐亮渐暗）。
 进目录运行 `make v1.3 build`，把 `bitstream.bit` 改名后用 `make put` 传到卡上。
@@ -165,7 +189,7 @@ Português、Français、Русский、Deutsch、Tiếng Việt、Italiano。
 写一个 `firmware/app_xxx.c`，在 `apps.h` 声明 `void app_xxx(void);`，在 `main.c` 的 `apps[]` 加一行，
 在 `firmware/Makefile` 的 `OBJECTS` 加 `app_xxx.o`。
 图标是 `tools/icons/` 里的 SVG 线条图：新图标画好后加进 `tools/mkicons.py` 的 `ICONS` 和 `gfx.h` 的 `ICON_*`，再运行 `mkicons.py`。
-控件见 `ui.h`，画图见 `gfx.h`，读写 SD 卡见 `fs.h`。
+控件见 `ui.h`，画图见 `gfx.h`，PNG 解码见 `png.h`，读写 SD 卡见 `fs.h`。
 
 ## 许可
 

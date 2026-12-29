@@ -9,6 +9,7 @@
 #include "hal.h"
 #include "lang.h"
 #include "resources.h"
+#include "settings.h"
 #include "sha256.h"
 #include "ui.h"
 #include "usbhost.h"
@@ -24,17 +25,6 @@ static FIL     file;
 static uint8_t chunk[CHUNK] __attribute__((aligned(4)));
 
 /* ---------------------------------------------------------------- 下载 */
-
-/* 让 ESP32 停止发送，并丢掉路上的数据 */
-static void abort_download(void)
-{
-	uint32_t t0 = hal_ms();
-
-	usb_write("\n", 1, 200);
-	while (hal_ms() - t0 < 500)
-		if (agent_byte() >= 0)
-			t0 = hal_ms();
-}
 
 /* 下载一个文件。out 为 NULL 时放在 chunk 里（要小于 CHUNK）。取消时返回空字符串 */
 static const char *download(const char *name, FIL *out, uint32_t *size)
@@ -60,7 +50,7 @@ static const char *download(const char *name, FIL *out, uint32_t *size)
 		if (c < 0) { /* 暂时没有数据 */
 			bool cancelled = ui_event() == EV_BACK;
 			if (cancelled || hal_ms() - last > 20000) {
-				abort_download();
+				agent_abort();
 				return cancelled ? "" : T("下载失败。请检查 Wi-Fi，稍后再试。");
 			}
 			continue;
@@ -70,7 +60,7 @@ static const char *download(const char *name, FIL *out, uint32_t *size)
 			last = hal_ms();
 		if (out && (n == CHUNK || pos + n == *size)) {
 			if (f_write(out, chunk, n, &w) != FR_OK || w != n) {
-				abort_download();
+				agent_abort();
 				return T("写 SD 卡失败，可能空间不够。");
 			}
 			pos += n;
@@ -282,6 +272,7 @@ static void update_board(const char *path)
 	}
 	ok = install(&im);
 	f_close(&file);
+	settings_updated(1 << AREA_SYSTEM | 1 << AREA_APP);
 	hal_log("[ota] board %s -> %s: %s\n", RES_VERSION, im.version, ok ? "ok" : "failed");
 	if (!ok) {
 		ui_text(T("更新 ICEPi OS"), T("更新没有完成，先不要断电。\n请检查 SD 卡，再更新一次。"));

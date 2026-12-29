@@ -1,7 +1,7 @@
 /* ESP32-S3 配套程序：经自带的 USB 串口接受 ICEPi OS 的命令，控制 Wi-Fi 和引脚。
  *
  * 命令一行一条，以 @ 开头；应答也以 @ 开头，最后一行是 @ok 或 @err <原因>。文字用十六进制传，避免空格和中文出错。
- *   @id                      @id icepi-agent 2 <发布版本>
+ *   @id                      @id icepi-agent 4 <发布版本>
  *   @wifi                    @wifi <已连接 0/1> <IP> <信号 dBm> <名称>
  *   @scan                    每个网络一行：@ap <信号 dBm> <要密码 0/1> <名称>
  *   @join <名称> <密码>      开始连接，立即返回；名称和密码存在 ESP32 里，上电自动重连
@@ -10,12 +10,24 @@
  *   @pin <引脚> <方式>       方式：i 输入，u 输入并上拉，0、1 输出；没设过的引脚是 n
  *   @echo <字节数>           后面的这些字节原样送回，收完才答 @ok，用来测通信
  *   @get <https 网址>        下载：@size <字节数>，接着是内容，最后 @ok 或 @err。中途收到任何字节就停下
+ *   @time                    @time <Unix 时间>，还没从网上取到时是 0
+ *   @hosts                   @hosts <已连接 0/1> <IP>，接着每个有文件共享（SMB）的主机一行：@host <IP> <名称>
+ *                            立即返回已经找到的，并在后台接着找
+ *   @ls <IP> <路径>          路径是 共享名/目录/…，空的列出共享名。每项一行：
+ *                            @entry <目录 0/1> <只读 0/1> <字节数> <修改时间> <名称>
+ *   @read <IP> <路径> <最多几字节>   读共享里的文件，应答格式同 @get，也能中途停下
+ *   @parts                   ESP32-S3 自己的 Flash 分区，格式同上
  * 不以 @ 开头的一行原样回显。
  */
 #include <Arduino.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <esp_http_client.h>
+#include <esp_ota_ops.h>
 #include <hal/usb_serial_jtag_ll.h>
+#include <mdns.h>
+
+#include "smb.h"
 
 /* 不包含 esp_crt_bundle.h：会找到 WiFiClientSecure 里同名的另一个文件 */
 extern "C" esp_err_t esp_crt_bundle_attach(void *conf);
@@ -163,6 +175,127 @@ static bool get(const String &url)
 	return ok;
 }
 
+/* ---------------------------------------------------------------- 时间、文件 */
+
+static int64_t now(void)
+{
+	time_t t = time(nullptr);
+	return t > 1700000000 ? t : 0; /* 没对过时的从 1970 年算起 */
+}
+
+/* 现在这个程序是什么时候换上的：第一次运行并取到时间时记下，换了程序就重记 */
+static int64_t updated(void)
+{
+	static int64_t t;
+	Preferences    p;
+	char           build[17] = "";
+
+	if (t)
+		return t;
+	esp_ota_get_app_elf_sha256(build, sizeof(build));
+	p.begin("agent");
+	if (p.getString("build") == build) {
+		t = p.getLong64("time");
+	} else if ((t = now())) {
+		p.putLong64("time", t);
+		p.putString("build", build);
+	}
+	p.end();
+	return t;
+}
+
+static void say_entry(const smb_entry &e)
+{
+	usb.printf("@entry %d %d %llu %lld %s\n", e.dir, e.readonly, e.size, e.mtime, hex(e.name).c_str());
+}
+
+static void parts(void)
+{
+	const esp_partition_t *running = esp_ota_get_running_partition();
+
+	for (auto it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr); it;
+	     it = esp_partition_next(it)) {
+		const esp_partition_t *p = esp_partition_get(it);
+		smb_entry              e = {};
+		strlcpy(e.name, p->label, sizeof(e.name));
+		e.size  = p->size;
+		e.mtime = p == running ? updated() : 0;
+		say_entry(e);
+	}
+}
+
+/* 用 mDNS 找广播了 SMB 服务的主机。找到过的一直留着，关机的打开时会报错 */
+static void hosts(void)
+{
+	static mdns_search_once_t *search;
+	static struct {
+		uint32_t ip;
+		String   name;
+	} found[16];
+	static int     n;
+	static bool    ready;
+	mdns_result_t *list = nullptr;
+
+	if (WiFi.status() != WL_CONNECTED) {
+		n = 0; /* 可能换了网络 */
+		usb.println("@hosts 0 0.0.0.0");
+		return;
+	}
+	usb.printf("@hosts 1 %s\n", WiFi.localIP().toString().c_str());
+	if (!ready)
+		ready = mdns_init() == ESP_OK;
+	if (search && mdns_query_async_get_results(search, 0, &list)) {
+		for (mdns_result_t *r = list; r; r = r->next)
+			for (mdns_ip_addr_t *a = r->addr; a; a = a->next) {
+				uint32_t ip = a->addr.type == ESP_IPADDR_TYPE_V4 ? a->addr.u_addr.ip4.addr : 0;
+				int      i  = 0;
+				while (i < n && found[i].ip != ip)
+					i++;
+				if (ip && i < 16) {
+					found[i] = {ip, r->instance_name ? r->instance_name : ""};
+					n        = max(n, i + 1);
+				}
+			}
+		mdns_query_results_free(list);
+		mdns_query_async_delete(search);
+		search = nullptr;
+	}
+	if (ready && !search)
+		search = mdns_query_async_new(nullptr, "_smb", "_tcp", MDNS_TYPE_PTR, 3000, 16, nullptr);
+	for (int i = 0; i < n; i++)
+		usb.printf("@host %s %s\n", IPAddress(found[i].ip).toString().c_str(), hex(found[i].name).c_str());
+}
+
+static bool ls(const String &ip, const String &path)
+{
+	static int left;
+	left              = 513; /* ICEPi OS 最多列 512 项，多一项让它知道没列完 */
+	const char *error = smb_list(ip.c_str(), path.c_str(), [](const smb_entry &e) {
+		say_entry(e);
+		return --left > 0;
+	});
+	reason = error ? error : "";
+	return !error;
+}
+
+static bool read_shared(const String &ip, const String &path, uint32_t limit)
+{
+	const char *error = smb_read(
+		ip.c_str(), path.c_str(), limit,
+		[](uint32_t size) {
+			usb.printf("@size %u\n", (unsigned)size);
+			usb.timeout = 5000; /* 主机解码图像时会停一会儿 */
+			return true;
+		},
+		[](const uint8_t *p, uint32_t n) {
+			uint8_t stop[64];
+			return usb.write(p, n) == n && !usb.read(stop);
+		});
+	usb.timeout = 200;
+	reason      = error ? error : "";
+	return !error;
+}
+
 static int echo_left; /* 还要原样送回的字节数 */
 
 static bool run(const String &line)
@@ -170,7 +303,7 @@ static bool run(const String &line)
 	String cmd = word(line, 0);
 
 	if (cmd == "id") {
-		usb.println("@id icepi-agent 2 " OS_VERSION);
+		usb.println("@id icepi-agent 4 " OS_VERSION);
 	} else if (cmd == "wifi") {
 		bool on = WiFi.status() == WL_CONNECTED;
 		usb.printf("@wifi %d %s %d %s\n", on, WiFi.localIP().toString().c_str(), on ? WiFi.RSSI() : 0,
@@ -200,6 +333,16 @@ static bool run(const String &line)
 		return word(line, 1).length() && m.length() == 1 && set_pin(word(line, 1).toInt(), m[0]);
 	} else if (cmd == "get") {
 		return get(word(line, 1));
+	} else if (cmd == "time") {
+		usb.printf("@time %lld\n", now());
+	} else if (cmd == "hosts") {
+		hosts();
+	} else if (cmd == "ls") {
+		return ls(word(line, 1), unhex(word(line, 2)));
+	} else if (cmd == "read") {
+		return read_shared(word(line, 1), unhex(word(line, 2)), word(line, 3).toInt());
+	} else if (cmd == "parts") {
+		parts();
 	} else if (cmd == "echo") {
 		echo_left = word(line, 1).toInt();
 	} else {
@@ -212,7 +355,9 @@ void setup()
 {
 	WiFi.mode(WIFI_STA);
 	WiFi.setAutoReconnect(true);
+	WiFi.setSleep(false); /* 省电模式下每次往返要一两百毫秒，读共享文件慢十几倍 */
 	WiFi.begin(); /* 用上次存下的名称和密码 */
+	configTime(0, 0, "pool.ntp.org", "ntp.aliyun.com");
 }
 
 void loop()
@@ -223,6 +368,8 @@ void loop()
 
 	if (!n)
 		delay(echo_left ? 0 : 1);
+	if (now())
+		updated();
 	while (i < n) {
 		if (echo_left) {
 			int k = min(echo_left, n - i);
@@ -237,7 +384,7 @@ void loop()
 		if (c == '\r')
 			continue;
 		if (c != '\n') {
-			if (line.length() < 512)
+			if (line.length() < 1200)
 				line += c;
 			continue;
 		}
