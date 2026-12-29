@@ -96,11 +96,15 @@ static int compare(const struct entry *a, const struct entry *b)
 	return lower(*p) - lower(*q);
 }
 
-bool is_bit(const char *name)
+bool has_ext(const char *name, const char *ext)
 {
-	int n = strlen(name);
-	return n > 4 && name[n - 4] == '.' && lower(name[n - 3]) == 'b' &&
-	       lower(name[n - 2]) == 'i' && lower(name[n - 1]) == 't';
+	int n = strlen(name), k = strlen(ext);
+
+	if (n <= k)
+		return false;
+	for (name += n - k; *ext && lower(*name) == *ext; name++, ext++)
+		;
+	return !*ext;
 }
 
 bool path_join(char *path, const char *name)
@@ -114,7 +118,7 @@ bool path_join(char *path, const char *name)
 	return true;
 }
 
-int dir_read(const char *path, bool only_bit, bool *truncated)
+int dir_read(const char *path, const char *ext, bool *truncated)
 {
 	static FILINFO info;
 	DIR            dir;
@@ -130,7 +134,8 @@ int dir_read(const char *path, bool only_bit, bool *truncated)
 
 		if (info.fname[0] == '.' || (info.fattrib & (AM_HID | AM_SYS)))
 			continue;
-		if (only_bit && ((info.fattrib & AM_DIR) || !is_bit(info.fname)))
+		if (ext && ((info.fattrib & AM_DIR) || !(*ext == '*' ? has_ext(info.fname, ".img") || has_ext(info.fname, ".bin")
+		                                                            : has_ext(info.fname, ext))))
 			continue;
 		if (n == DIR_MAX) {
 			*truncated = true;

@@ -208,7 +208,7 @@ def main():
                 small[ord(c)] = (small_latin if ord(c) < 0x2000 else small_cjk).small(c)
         return text
 
-    is_hint = lambda key: "K0" in key or key.startswith("转动") or key == "请勿断电或拔卡"
+    is_hint = lambda key: "K0：" in key or key.startswith("转动") or key == "请勿断电或拔卡"
 
     # ---- 界面文字
     with open(os.path.join(ROOT, "tools", "strings.json")) as f:

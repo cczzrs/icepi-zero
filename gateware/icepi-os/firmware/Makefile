@@ -6,7 +6,7 @@ include $(SOC_DIRECTORY)/software/common.mak
 
 OUT     := $(BUILD)/firmware
 OBJECTS := $(addprefix $(OUT)/, crt0.o main.o hal_icepi.o sd.o gfx.o ui.o fs.o usb.o font.o \
-             app_settings.o app_files.o app_hardware.o app_programs.o lang.o strings.o ff.o ffunicode.o)
+             app_settings.o app_files.o app_hardware.o app_programs.o app_system.o app_esp32.o sha256.o esp32.o usbhost.o lang.o strings.o ff.o ffunicode.o)
 FATFS   := $(addprefix $(OUT)/fatfs/, ff.c ff.h ffunicode.c diskio.h ffconf.h)
 
 CFLAGS += -O2 -I$(OUT) -I$(OUT)/fatfs -I.
@@ -19,8 +19,8 @@ $(OUT)/fatfs/ffconf.h: ffconf.h
 $(OUT)/fatfs/%: $(LIBFATFS_DIRECTORY)/%
 	mkdir -p $(@D) && cp $< $@
 
-$(OUT)/resources.h: $(BUILD)/build.log ../tools/mkresources.py | $(OUT)/fatfs/ffconf.h
-	$(PYTHON) ../tools/mkresources.py $(BUILD)/build.log $(RES_CSR) > $@
+$(OUT)/resources.h: $(BUILD)/build.log ../tools/mkresources.py ../VERSION | $(OUT)/fatfs/ffconf.h
+	$(PYTHON) ../tools/mkresources.py $(BUILD)/build.log $(RES_CSR) ../VERSION > $@
 
 $(OBJECTS): | $(FATFS) $(OUT)/resources.h
 $(OUT)/font.o: font.bin small.bin icons.bin

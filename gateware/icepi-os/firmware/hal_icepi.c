@@ -12,7 +12,7 @@
 #include "gfx.h"
 #include "hal.h"
 
-#if APP_ADDR != FLASH_APP || APP_SIZE != FLASH_APP_SIZE || SETTINGS_ADDR != FLASH_SETTINGS
+#if FLASH_BOOT_ADDRESS - SPIFLASH_BASE != FIRMWARE_ADDR || APP_ADDR != FLASH_APP || APP_SIZE != FLASH_APP_SIZE || SETTINGS_ADDR != FLASH_SETTINGS
 #error "hal.h 的 Flash 分区与 soc.py 不一致"
 #endif
 
@@ -173,6 +173,39 @@ void hal_log(const char *fmt, ...)
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	hal_uart_write(buf, strlen(buf));
+}
+
+/* ---------------------------------------------------------------- USB 主机 */
+
+int hal_usb_line(int port)
+{
+	return usbhost_line_read() >> (2 * port) & 3;
+}
+
+void hal_usb_ctrl(int port, bool sof, bool reset)
+{
+	usbhost_ctrl_write(port | sof << 1 | reset << 2);
+}
+
+int hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68])
+{
+	uint32_t status, word;
+
+	for (int i = 0; i < n; i += 4) {
+		memcpy(&word, packet + i, 4);
+		usbhost_tx_write(word);
+	}
+	usbhost_start_write(n | token << 8);
+	while ((status = usbhost_status_read()) & 1)
+		;
+	if (status & 2)
+		return -1;
+	n = status >> 2;
+	for (int i = 0; i < n; i += 4) {
+		word = usbhost_rx_read();
+		memcpy(reply + i, &word, 4);
+	}
+	return n;
 }
 
 /* ---------------------------------------------------------------- 重启 */

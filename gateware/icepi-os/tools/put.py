@@ -2,7 +2,7 @@
 """经 USB 串口把文件写进板上的 SD 卡，不用拔卡。板子要正在运行 icepi-os。
 
 用法：python3 tools/put.py [-f] [--to 目录] 文件...
-  .bit 默认放到 /bit/，其他文件放到根目录。
+  .bit 默认放到 /bit/，.bin 放到 /esp32/，.img 放到 /system/，其他文件放到根目录。
   卡上已有同名文件且内容不同时会拒绝，加 -f 才覆盖。
 """
 
@@ -100,7 +100,7 @@ def main():
     with serial.serial_for_url(ports[0], BAUD, timeout=0.1) as port:
         for f in a.files:
             name = os.path.basename(f)
-            to   = a.to if a.to is not None else "/bit" if name.lower().endswith(".bit") else "/"
+            to   = a.to if a.to is not None else {".bit": "/bit", ".bin": "/esp32", ".img": "/system"}.get(name[-4:].lower(), "/")
             path = "/" + "/".join(x for x in (to + "/" + name).split("/") if x)
             t0   = time.time()
             try:

@@ -66,8 +66,8 @@ static void language_item(int i, char *left, char *right)
 
 static void choose_language(void)
 {
-	int sel = settings.language;
-	int i   = ui_list(T("语言"), T("按下：选用　K0：返回"), N_LANGS, language_item, &sel, 0);
+	struct ui_pos pos = {settings.language, 0};
+	int           i   = ui_list(T("语言"), T("按下：选用　K0：返回"), N_LANGS, language_item, &pos, 0);
 	if (i >= 0)
 		settings.language = i;
 }
@@ -75,12 +75,12 @@ static void choose_language(void)
 void app_settings(void)
 {
 	struct settings old = settings;
-	int             sel = 0;
+	struct ui_pos   pos = {0, 0};
 
 	for (;;) {
 		int old_language = settings.language;
 
-		switch (ui_list(T("系统设置"), T("按下：更改　K0：保存并返回"), 7, item, &sel, 0)) {
+		switch (ui_list(T("系统设置"), T("按下：更改　K0：保存并返回"), 7, item, &pos, 0)) {
 		case 0:
 			choose_language();
 			break;

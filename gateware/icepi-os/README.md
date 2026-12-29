@@ -10,9 +10,9 @@ LiteX SoC（VexRiscv，50 MHz，32 MB SDRAM），C 固件，界面支持 14 种�
 | 应用 | 功能 |
 |---|---|
 | 系统设置 | 语言、亮度、旋转 180°、反色、旋钮反向、恢复默认、关于；存 Flash |
-| 文件管理 | 浏览 microSD 卡（FAT32）、看属性、看 UTF-8 文本（前 64 KB）、删除文件、运行 `.bit` |
-| 硬件资源 | 主频、内存、SD 卡容量、FPGA 资源、运行时间、旋钮状态、LED 测试 |
-| 自定义程序 | 列出 SD 卡 `/bit/` 里的 `.bit`，选中后写入 Flash 程序区并重启进入 |
+| 文件管理 | 浏览 microSD 卡（FAT32）、看属性、看 UTF-8 文本（前 64 KB）、删除文件、运行 `.bit`、把 `.bin` 烧录到 ESP32-S3 |
+| 硬件资源 | 设备列表，选中看详情：Icepi Zero（主频、内存、SD 卡、FPGA 资源、LED 测试）、显示屏和旋钮、ESP32-S3（烧录、Wi-Fi、引脚、串口）；USB 口上接了别的设备会自动多一行 |
+| 自定义程序 | 列出 SD 卡 `/bit/` 里的 `.bit`，选中后写入 Flash 程序区并重启进入；“系统镜像”：从 GitHub 下载最新发布版，更新 Icepi Zero 和 ESP32-S3 |
 
 菜单运行时，电脑可以经 USB 把文件直接写进板上的 SD 卡，见下面的 `make put`。
 
@@ -48,6 +48,59 @@ PROGRAMN 对干扰很敏感。本系统运行时，38 脚一直主动输出高�
 
 不焊飞线，其他功能不受影响。
 
+## ESP32-S3
+
+用数据线把 ESP32-S3 自带的 USB 口（不是经 CH340 等芯片的串口）接到本板标 1 或 2 的 USB-C 口，两个口都行。
+菜单在“硬件资源”里的 ESP32-S3：
+
+| 项目 | 功能 | 要配套程序 |
+|---|---|---|
+| 配套程序 | 显示有没有、第几版 | |
+| Wi-Fi | 扫描、用旋钮输密码、连接，显示 IP 和信号；断开并忘记密码 | 是 |
+| 引脚控制 | 31 个引脚逐个设为输入、输入（上拉）、输出 0、输出 1，并显示电平 | 是 |
+| 串口终端 | 显示它的 USB 串口输出，也能发一行文字 | |
+| 通信测试 | 发 256 KB 再收回，逐字节核对，给出速度 | 是 |
+| 烧录程序 | 列出 SD 卡 `/esp32/` 里的 `.bin`，写入并用 MD5 校验 | |
+| 备份程序 | 把整片 Flash 存到 `/esp32/backup-N.bin` 并校验；要恢复就用“烧录程序”选它 | |
+| 重启 ESP32-S3 | 复位 | |
+
+烧录和备份用的是芯片自带的下载程序，它里面原来是什么程序都行，不用按 BOOT 键。
+实测（XIAO ESP32S3）：烧录 730 KB 约 18 秒，备份 8 MB 约 2 分半，通信测试每个方向 156 KB/s。
+`.bin` 里有分区表的（合并过的整片文件、备份）从 0 写起，只有应用的写到 0x10000。
+
+配套程序的源码在 `esp32/`。先 `make agent`（需要 PlatformIO），再 `make put FILES=build/icepi-agent.bin`，
+然后在“烧录程序”里选它。**它会覆盖 ESP32-S3 现有的程序，要保留就先备份。**
+Wi-Fi 的名称和密码存在 ESP32-S3 里，上电自动重连；备份文件里也会带着它们。
+
+引脚控制不开放 19、20（USB）和 26～37（Flash、PSRAM）。没设置过的引脚保持原样，重启后全部恢复原样。
+
+FPGA 里的 USB 主机（`usbhost.py`）只做全速 12 Mb/s 的收发，协议在 `firmware/usbhost.c`，通信只支持 ESP32-S3 的 `303a:1001`。
+别的设备只显示产品名、厂商、VID:PID 和速度，不能使用；低速设备（一些键盘、鼠标）只能看出接了东西。
+排针上接的东西没有统一的识别办法，不会自动出现。
+三个 USB-C 口的 5V 是连通的，不要让 ESP32-S3 另外再接一路电源。
+
+## 系统镜像（OTA 更新）
+
+“自定义程序”的第一行。镜像放在 SD 卡 `/system/`：
+
+- **从 GitHub 下载最新版**：经 ESP32-S3 的 Wi-Fi 下载[最新发布版](https://github.com/cczzrs/icepi-zero/releases/latest)。
+  没连 Wi-Fi 时先让你选网络。只下载卡上没有或内容不同的文件，旧版本留着，可以退回去。
+- **选中 `icepi-zero-版本.img`**：更新 Icepi Zero 的比特流和固件，约半分钟，写完自动重启进新系统。
+- **选中 `esp32-s3-版本.bin`**：更新 ESP32-S3 的配套程序，Wi-Fi 密码保留。
+
+正在运行的版本右边标着“当前版本”。不联网也能更新：在电脑上 `make put FILES=xxx.img`，它会放到 `/system/`。
+
+**更新 Icepi Zero 时不能断电。** 断电会让板子无法启动，要接电脑用 `make install` 重新写入。
+没焊飞线的板子写完后不会自动重启，断电再上电即可。
+
+怎样保证文件是对的：
+- 下载只走 HTTPS，ESP32-S3 用根证书核对服务器；清单里有每个文件的 SHA-256，写到卡上后重读核对，对了才改成正式文件名。
+- 写 Icepi Zero 前核对镜像自带的 SHA-256，写完再对 Flash 算一遍。
+- 镜像没有签名：能往这个 GitHub 仓库发布的人，就能决定板子装什么。
+
+发布新版：改 `VERSION`，运行 `make release`，把 `build/release/` 里的三个文件放进一个 GitHub 发布版（不能是草稿或预发布）。
+下载地址写在 `firmware/app_system.c` 的 `RELEASE`。
+
 ## 环境
 
 - [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases)，放在 `~/oss-cad-suite`
@@ -67,8 +120,10 @@ pip install meson ninja pyserial
 - `make debug`：载入 SRAM，再经串口载入固件；断电后恢复原样
 - `make install`：写入 Flash，上电自动运行。**会覆盖 0 地址现有的比特流**
 - `make put FILES="a.bit 说明.txt"`：经 USB 把文件写进板上的 SD 卡，不用拔卡。板子要正在运行 icepi-os。
-  `.bit` 放到 `/bit/`，其他放到根目录；同名但内容不同时拒绝，加 `FORCE=1` 覆盖。指定目录用 `tools/put.py --to 目录`。
+  `.bit` 放到 `/bit/`，`.bin` 放到 `/esp32/`，`.img` 放到 `/system/`，其他放到根目录；同名但内容不同时拒绝，加 `FORCE=1` 覆盖。指定目录用 `tools/put.py --to 目录`。
   每帧和整个文件都有 CRC，先写 `.part` 临时文件，读回校验通过才改名；100 KB 约 3 秒
+- `make agent`：编译 ESP32-S3 的配套程序，得到 `build/icepi-agent.bin`
+- `make release`：打包发布用的系统镜像，放在 `build/release/`
 - `make test`：模块仿真、固件在电脑端运行、USB 传文件、整机仿真；截图在 `build/host`、`build/sim/run`
 
 试切换用的小程序在 `examples/`：`alternate`（单双号灯交替）、`breathe`（一起渐亮渐暗）。
@@ -85,7 +140,7 @@ pip install meson ninja pyserial
 
 拉低 PROGRAMN 后芯片从 0x400000 启动；断电再上电从 0 启动，回到本系统，
 启动时的约 2 秒流水灯来自 LiteX BIOS。
-固件只能擦写程序区和设置区。
+固件平时只擦写程序区和设置区，只有更新系统时才写前两个区；那时程序区也会换成新系统的比特流，这样重启后直接进新系统。
 
 运行前会检查前导码、芯片 ID（LFE5U-25F）和文件结尾，写入后重读文件与 Flash 比对，有一项不过就不重启。
 检查不出比特流是不是为别的板子编译的。比特流如果把排针 38 驱动为低，会反复重启，断电即可返回。

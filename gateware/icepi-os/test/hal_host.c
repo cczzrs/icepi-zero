@@ -9,6 +9,8 @@
  *   x X        拔卡、插卡
  *   f:N        再读 N 个扇区后拔卡
  *   c          下一次写 Flash 悄悄写错一位
+ *   e u U      ESP32 悄悄写错一位；拔掉 ESP32；插拔 1 号口上的设备（见 esp32_model.c）
+ *   t:文字     等到屏幕上出现这段文字（不能含空格）
  *   w:N        等电脑传完 N 个文件（成功或失败都算）
  *
  * 环境变量 FW_UART=端口：把 USB 串口接到本机 TCP 端口，此时用真实时间。
@@ -30,6 +32,8 @@
 #include "hal.h"
 
 extern int  firmware_main(void);
+extern void esp_model_open(void), esp_model_close(void), esp_model_corrupt(void), esp_model_unplug(void),
+	esp_model_plug_other(void);
 extern void gfx_flush_real(void);
 extern void gfx_small_real(int x, int y, int max_w, const char *s, uint16_t color);
 extern void gfx_text_real(int x, int y, int max_w, const char *s, uint16_t color, int scale);
@@ -189,6 +193,7 @@ static void finish(void)
 	fclose(f);
 	if (sd)
 		fclose(sd);
+	esp_model_close();
 	printf("END\n");
 	exit(0);
 }
@@ -228,6 +233,18 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 			return enc;
 		}
 	}
+	if (script && !strncmp(script, "t:", 2)) {
+		char text[64] = "";
+		sscanf(script + 2, "%63s", text);
+		if (!strstr(screen, text)) {
+			static int count;
+			if (++count > 300000) {
+				printf("ERROR 等不到 %s，屏幕上是 %s\n", text, screen);
+				exit(1);
+			}
+			return enc;
+		}
+	}
 	t = strsep(&script, " ");
 	if (!t)
 		finish();
@@ -241,6 +258,9 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 	case 'X': card = true; break;
 	case 'f': fail_after = atol(t + 2); break;
 	case 'c': corrupt = true; break;
+	case 'e': esp_model_corrupt(); break;
+	case 'u': esp_model_unplug(); break;
+	case 'U': esp_model_plug_other(); break;
 	}
 	return enc;
 }
@@ -375,6 +395,7 @@ int main(int argc, char **argv)
 	}
 	script = argv[3];
 	uart_open();
+	esp_model_open();
 	signal(SIGPIPE, SIG_IGN);
 	return firmware_main();
 }

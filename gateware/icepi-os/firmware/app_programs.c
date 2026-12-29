@@ -123,9 +123,7 @@ void run_bitstream(const char *path)
 		return;
 	}
 
-	ui_frame(TITLE, "");
-	gfx_text(20, 100, LCD_W - 40, T("正在重启…"), C_TEXT, 1);
-	gfx_flush();
+	ui_message(TITLE, T("正在重启…"));
 	hal_reboot();
 	hal_log("[run] still running\n");
 	ui_text(TITLE, T("比特流已写好，但没有重启。\n请检查飞线：R48 的 2 号焊盘经电阻接排针 38 脚。"));
@@ -133,31 +131,38 @@ void run_bitstream(const char *path)
 
 static void item(int i, char *left, char *right)
 {
-	strcpy(left, dir_list[i]->name);
-	snprintf(right, UI_RIGHT, "%lu KB", (unsigned long)(dir_list[i]->size / 1024));
+	if (i == 0) {
+		strcpy(left, T("系统镜像"));
+		strcpy(right, T("目录 >"));
+		return;
+	}
+	strcpy(left, dir_list[i - 1]->name);
+	snprintf(right, UI_RIGHT, "%lu KB", (unsigned long)(dir_list[i - 1]->size / 1024));
 }
 
 void app_programs(void)
 {
-	static char path[PATH_MAX_LEN];
-	int         sel = 0;
+	static char   path[PATH_MAX_LEN];
+	struct ui_pos pos = {0, 0};
 
 	if (!fs_mount())
 		return;
 	for (;;) {
 		bool truncated;
-		int  n = dir_read(BIT_DIR, true, &truncated), i;
+		int  n = dir_read(BIT_DIR, ".bit", &truncated), i;
 
-		if (n <= 0) {
-			ui_text(TITLE, T("没有找到程序。\n请在 SD 卡根目录建 bit 文件夹，放入 LFE5U-25F 的 .bit 文件。"));
-			return;
-		}
-		i = ui_list(TITLE, truncated ? T("只列出前 512 项　K0：返回") : T("按下：运行　K0：返回"), n, item,
-		            &sel, 0);
+		if (n < 0) /* 还没有 bit 文件夹 */
+			n = 0;
+		i = ui_list(TITLE, truncated ? T("只列出前 512 项　K0：返回") : T("按下：运行　K0：返回"), n + 1, item,
+		            &pos, 0);
 		if (i < 0)
 			return;
+		if (i == 0) {
+			app_system();
+			continue;
+		}
 		strcpy(path, BIT_DIR);
-		path_join(path, dir_list[i]->name);
+		path_join(path, dir_list[i - 1]->name);
 		run_bitstream(path);
 	}
 }

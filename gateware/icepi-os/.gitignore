@@ -2,3 +2,4 @@ build/
 __pycache__/
 backup/
 !tools/strings.json
+.pio/

@@ -1,5 +1,6 @@
 #include "ui.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "hal.h"
@@ -91,21 +92,22 @@ static void scrollbar(int first, int shown, int total)
 	gfx_strip(LCD_W - 3, BAR_H + y, 2, len, C_DIM, len);
 }
 
-int ui_list(const char *title, const char *hint, int count, ui_item_fn item, int *sel,
+int ui_list(const char *title, const char *hint, int count, ui_item_fn item, struct ui_pos *pos,
             uint32_t refresh_ms)
 {
-	int first = 0;
-
 	for (;;) {
-		int      ev;
+		int      ev, first = pos->first, *sel = &pos->sel;
 		uint32_t t0;
 
 		if (*sel >= count)
 			*sel = count ? count - 1 : 0;
+		if (first > count - ROWS) /* 行数变少了，不留空行 */
+			first = count > ROWS ? count - ROWS : 0;
 		if (*sel < first)
 			first = *sel;
 		if (*sel >= first + ROWS)
 			first = *sel - ROWS + 1;
+		pos->first = first;
 
 		ui_frame(title, hint);
 		for (int r = 0; r < ROWS && first + r < count; r++) {
@@ -145,6 +147,8 @@ int ui_list(const char *title, const char *hint, int count, ui_item_fn item, int
 			return *sel;
 		else if (ev == EV_BACK)
 			return -1;
+		else if (ev == EV_NONE && pos->poll)
+			return UI_REFRESH;
 	}
 }
 
@@ -191,6 +195,13 @@ static void draw_line(int y, const char *s, const char *end)
 	memcpy(buf, s, n);
 	buf[n] = 0;
 	gfx_text(8, y, LCD_W - 24, buf, C_TEXT, 1);
+}
+
+void ui_message(const char *title, const char *text)
+{
+	ui_frame(title, "");
+	gfx_text(20, 100, LCD_W - 40, text, C_TEXT, 1);
+	gfx_flush();
 }
 
 #define TEXT_ROWS  10
@@ -264,6 +275,71 @@ bool ui_confirm(const char *title, const char *text)
 			break;
 		case EV_OK:
 			return sel == 1;
+		default:
+			return false;
+		}
+	}
+}
+
+#define KEY_COLS 19
+#define KEY_H    22
+
+bool ui_input(const char *title, char *buf, int size)
+{
+	static const char        keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	                                  " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+	static const char *const label[2] = {"删除", "完成"};
+	const int                n_keys = sizeof(keys) - 1; /* 95 个，正好 5 行 */
+	const int                y0 = BAR_H + 36, y1 = y0 + 5 * KEY_H + 6;
+	char                     text[128];
+	int                      sel = 0, n;
+
+	snprintf(text, sizeof(text), "%s", buf);
+	for (;;) {
+		frame(title, T("转动：选择　按下：输入　K0：取消"), true);
+		n = strlen(text);
+		gfx_text(8, BAR_H + 9, LCD_W - 16, n > 37 ? text + n - 37 : text, C_TEXT, 1); /* 只显示末尾 */
+		gfx_rect(8 + 8 * (n > 37 ? 37 : n), BAR_H + 24, 8, 1, C_TEXT);
+		ui_line(y0 - 4, false);
+		for (int i = 0; i < n_keys; i++) {
+			char c[2] = {keys[i]};
+			int  x = 8 + i % KEY_COLS * 16, y = y0 + i / KEY_COLS * KEY_H;
+			if (i == sel)
+				gfx_rect(x, y, 16, KEY_H, C_SELECT);
+			if (c[0] == ' ') /* 空格画成一个槽 */
+				gfx_rect(x + 3, y + 15, 10, 2, i == sel ? C_SELTEXT : C_DIM);
+			else
+				gfx_text(x + 4, y + 3, 8, c, i == sel ? C_SELTEXT : C_DIM, 1);
+		}
+		ui_line(y1, true);
+		for (int i = 0; i < 2; i++) {
+			int w = gfx_text_width(T(label[i])), h = LCD_H - BAR_H - y1 - 1;
+			if (sel == n_keys + i)
+				gfx_strip(i * LCD_W / 2 + GAP, y1 + 1, LCD_W / 2 - 2 * GAP, h, C_SELECT, LCD_W / 2 - 2 * GAP);
+			gfx_text(LCD_W / 4 + i * LCD_W / 2 - w / 2, y1 + 1 + (h - 16) / 2, w, T(label[i]),
+			         sel == n_keys + i ? C_SELTEXT : C_DIM, 1);
+		}
+
+		switch (ui_wait()) {
+		case EV_NEXT:
+			sel = (sel + 1) % (n_keys + 2);
+			break;
+		case EV_PREV: /* 从 a 往回转一格就是“完成” */
+			sel = (sel + n_keys + 1) % (n_keys + 2);
+			break;
+		case EV_OK:
+			if (sel == n_keys + 1) {
+				strcpy(buf, text);
+				return true;
+			}
+			if (sel == n_keys) {
+				if (n)
+					text[n - 1] = 0;
+			} else if (n < size - 1 && n < (int)sizeof(text) - 1) {
+				text[n]     = keys[sel];
+				text[n + 1] = 0;
+			}
+			break;
 		default:
 			return false;
 		}

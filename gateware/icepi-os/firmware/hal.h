@@ -7,6 +7,9 @@
 #include <stdint.h>
 
 /* Flash 分区，与 soc.py 一致 */
+#define SYSTEM_ADDR   0        /* 系统比特流 */
+#define SYSTEM_SIZE   0x400000 /* 含固件；只有 app_system.c 更新系统时才写 */
+#define FIRMWARE_ADDR 0x200000
 #define APP_ADDR      0x400000
 #define APP_SIZE      0x200000
 #define SETTINGS_ADDR 0xFF0000
@@ -25,7 +28,7 @@ int  hal_encoder(void); /* A/B 边沿累计值 */
 int  hal_keys(void);    /* KEY_* 按下为 1 */
 void hal_leds(int mask);
 
-/* 地址只允许在程序区和设置区内，否则返回 false */
+/* 一次只允许写一个区，不能跨区，否则返回 false */
 const uint8_t *hal_flash(uint32_t addr); /* 内存映射读 */
 bool hal_flash_erase(uint32_t addr, uint32_t len);
 bool hal_flash_write(uint32_t addr, const uint8_t *data, uint32_t len);
@@ -42,11 +45,19 @@ int  hal_uart_read(void); /* 没有数据返回 -1 */
 void hal_uart_write(const char *s, int n);
 void hal_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* USB 主机，两个口（丝印 1、2），每次用一个，见 usbhost.py */
+int  hal_usb_line(int port); /* bit0 D+，bit1 D−。D+ 为高说明接了全速设备 */
+void hal_usb_ctrl(int port, bool sof, bool reset); /* sof：每 1 ms 发心跳包；reset：拉低总线 */
+/* 发令牌包，n 不为 0 时再发数据包（PID、内容、CRC16，最多 67 字节），然后收应答。
+ * 返回应答的字节数（从 PID 起，含 CRC16，校验已查过）；0 没有应答，-1 应答有错 */
+int  hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68]);
+
 void hal_reboot(void); /* 拉低 PROGRAMN；1 秒后仍返回说明没有重启 */
 
 static inline bool flash_range_ok(uint32_t addr, uint32_t len)
 {
-	return (addr >= APP_ADDR && len <= APP_SIZE && addr - APP_ADDR <= APP_SIZE - len) ||
+	return (len <= SYSTEM_SIZE && addr <= SYSTEM_SIZE - len) ||
+	       (addr >= APP_ADDR && len <= APP_SIZE && addr - APP_ADDR <= APP_SIZE - len) ||
 	       (addr == SETTINGS_ADDR && len <= 0x10000);
 }
 

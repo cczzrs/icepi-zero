@@ -1,9 +1,10 @@
-"""lcd.py 和 encoder.py 的仿真。运行：python test/test_hw.py"""
+"""lcd.py、encoder.py 和 usbhost.py 的仿真。运行：python test/test_hw.py"""
 
 import os
 import random
 import sys
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -11,6 +12,8 @@ from migen import *
 
 from encoder import Encoder
 from lcd import LCD
+import usbhost
+from usbhost import Rx, Tx, USBHost
 
 
 class LCDPads:
@@ -184,6 +187,140 @@ class TestEncoder(unittest.TestCase):
                 yield
             self.assertEqual((yield dut.keys.status), 2)
         self.run_enc(stim)
+
+
+def crc16(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = crc >> 1 ^ (0xA001 if crc & 1 else 0)
+    return bytes([~crc & 0xFF, ~crc >> 8 & 0xFF])
+
+
+class USBBench(Module):
+    """主机的 0 号口空着，1 号口接一个设备；设备时钟比主机慢 0.5%。"""
+    def __init__(self):
+        self.submodules.host = host = USBHost()
+        dp, dn = Signal(reset=1), Signal()  # 1 号口线上的电平
+        self.submodules.tx = tx = ClockDomainsRenamer("dev")(Tx())
+        self.submodules.rx = rx = ClockDomainsRenamer("dev")(Rx(dp, dn))
+        self.comb += [
+            dp.eq(Mux(host.dp[1].oe, host.dp[1].o, Mux(tx.oe, tx.dp, 1))),
+            dn.eq(Mux(host.dn[1].oe, host.dn[1].o, Mux(tx.oe, tx.dn, 0))),
+            host.dp[1].i.eq(dp),
+            host.dn[1].i.eq(dn),
+            rx.enable.eq(~tx.oe),
+        ]
+
+
+class TestUSBHost(unittest.TestCase):
+    IN, OUT = b"\x69\x05\x08", b"\xe1\x05\x08"
+
+    def run_usb(self, stim, answers):
+        """answers：设备对每个令牌包（及其数据包）的应答，None 表示不答。返回设备收到的包。"""
+        dut, seen, answers = USBBench(), [], list(answers)
+        self.assertGreater(len(answers), 0)
+
+        def device():
+            pkt, last = b"", None
+            while True:
+                yield
+                if (yield dut.rx.valid):
+                    pkt += bytes([(yield dut.rx.data)])
+                if not (yield dut.rx.eop):
+                    continue
+                self.assertFalse((yield dut.rx.error))
+                seen.append(pkt)
+                last, pkt, before = pkt, b"", last
+                if last[0] != 0x69 and last[0] & 3 != 3:
+                    continue
+                reply = answers.pop(0)
+                if reply is None:
+                    continue
+                for _ in range(20):
+                    yield
+                for k, b in enumerate(reply):
+                    yield dut.tx.data.eq(b)
+                    yield dut.tx.last.eq(k == len(reply) - 1)
+                    yield dut.tx.start.eq(k == 0)
+                    yield
+                    yield dut.tx.start.eq(0)
+                    while not (yield dut.tx.next):
+                        yield
+
+        run_simulation(dut, {"sys": [stim(dut.host)], "dev": [passive(device)()], "usb": []},
+                       clocks={"sys": 200, "usb": 208, "dev": 209})
+        return seen
+
+    def xfer(self, host, token, data=b""):
+        for k in range(0, len(data), 4):
+            yield from write(host.tx, int.from_bytes(data[k:k + 4], "little"))
+        yield from write(host.start, len(data) | int.from_bytes(token, "little") << 8)
+        n = 0
+        while (yield host.status.status) & 1:
+            n += 1
+            assert n < 100000, "传输不结束"
+            yield
+        status, out = (yield host.status.status), b""
+        size = status >> 2
+        while len(out) < size:
+            out += (yield host.rx.status).to_bytes(4, "little")
+            yield host.rx.we.eq(1)
+            yield
+            yield host.rx.we.eq(0)
+            yield
+        return status >> 1 & 1, out[:size]
+
+    def test_transfers(self):
+        rnd   = random.Random(3)
+        big   = b"\x4b" + b"\xff"*20 + rnd.randbytes(44)  # 一串 1，要插位
+        big  += crc16(big[1:])
+        small = b"\xc3" + crc16(b"")
+        bad   = big[:30] + bytes([big[30] ^ 4]) + big[31:]
+        got   = []
+
+        def stim(host):
+            yield host.ctrl.storage.eq(1)
+            for _ in range(50):
+                yield
+            self.assertEqual((yield host.line.status), 0b0100)
+            for token, data in 3*((self.IN, b""), (self.OUT, big), (self.IN, b""), (self.IN, b""), (self.IN, b""),
+                                (self.OUT, small)):
+                got.append((yield from self.xfer(host, token, data)))
+
+        seen = self.run_usb(stim, 3*[big, b"\xd2", b"\x5a", None, bad, b"\x1e"])
+        self.assertEqual(got, 3*[(0, big), (0, b"\xd2"), (0, b"\x5a"), (0, b""), (1, bad), (0, b"\x1e")])
+        # 只有校验正确的数据包才回 ACK
+        self.assertEqual(seen, 3*[self.IN, b"\xd2", self.OUT, big, self.IN, self.IN, self.IN, self.OUT, small])
+
+    def test_sof(self):
+        """开着心跳包连续传输：两者不相撞。帧缩短到 9000 拍，多遇到几次边界。"""
+        data = b"\xc3" + bytes(range(64))
+        data += crc16(data[1:])
+        n = 8
+
+        def stim(host):
+            yield host.ctrl.storage.eq(3)
+            for _ in range(n):
+                self.assertEqual((yield from self.xfer(host, self.IN)), (0, data))
+
+        with unittest.mock.patch.object(usbhost, "FRAME", 9000):
+            seen = self.run_usb(stim, [data]*n)
+        self.assertEqual([p for p in seen if p != b"\xa5\x00\x10"], [self.IN, b"\xd2"]*n)
+        self.assertGreaterEqual(seen.count(b"\xa5\x00\x10"), 3)
+
+    def test_reset(self):
+        def stim(host):
+            yield host.ctrl.storage.eq(5)
+            for _ in range(20):
+                yield
+            self.assertEqual((yield host.line.status), 0)  # D+、D− 都拉低
+            yield host.ctrl.storage.eq(1)
+            for _ in range(20):
+                yield
+            self.assertEqual((yield host.line.status), 0b0100)
+        self.run_usb(stim, [None])
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ _io = [
     ("encoder", 0, Subsignal("a", Pins(1)), Subsignal("b", Pins(1)),
                    Subsignal("push", Pins(1)), Subsignal("k0", Pins(1))),
     ("programn", 0, Pins(1)),
+    *[("usb", i, Subsignal("d_p", Pins(1)), Subsignal("d_n", Pins(1)), Subsignal("pullup", Pins(2))) for i in range(2)],
     ("spiflash", 0, Subsignal("clk", Pins(1)), Subsignal("cs_n", Pins(1)),
                     Subsignal("mosi", Pins(1)), Subsignal("miso", Pins(1))),
     ("spisdcard", 0, Subsignal("clk", Pins(1)), Subsignal("cs_n", Pins(1)),
@@ -51,6 +52,8 @@ class SimSoC(SoCCore):
             integrated_rom_size=0, cpu_reset_address=0x40000000,
             integrated_main_ram_size=0x200000, integrated_main_ram_init=main_ram_init)
         self.crg = CRG(platform.request("sys_clk"), platform.request("sys_rst"))
+        self.cd_usb = ClockDomain()  # 没有接设备，时钟快慢无所谓
+        self.comb += self.cd_usb.clk.eq(ClockSignal("sys")), self.cd_usb.rst.eq(ResetSignal("sys"))
         self.leds = LedChaser(platform.request("user_led"), self.sys_clk_freq)
         add_peripherals(self)
 

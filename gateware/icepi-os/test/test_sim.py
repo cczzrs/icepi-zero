@@ -23,7 +23,7 @@ SCRIPTS = {
     "settings": "o n o n n o b s:after",
     "files":    "n o s:root n o o s:text b n o n n o n o s:deleted",
     "hardware": "n n o s:hw",
-    "run":      "p o o n o s:end",
+    "run":      "p o n o n o s:end",
 }
 
 

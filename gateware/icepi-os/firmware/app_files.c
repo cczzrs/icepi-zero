@@ -80,24 +80,29 @@ static void delete_file(const char *path, const char *name)
 		ui_text(T("删除文件"), r == FR_DENIED ? T("没有删除：文件是只读的。") : T("删除失败。请检查 SD 卡。"));
 }
 
-static bool menu_bit;
+static enum { PLAIN, BIT, BIN } menu_kind; /* .bit、.bin 比其他文件多第一项 */
 
 static void action_item(int i, char *left, char *right)
 {
 	static const char *const name[] = {"运行（重启进入）", "查看文本", "属性", "删除"};
-	strcpy(left, T(name[menu_bit ? i : i + 1]));
+	strcpy(left, menu_kind == BIN && i == 0 ? T("烧录到 ESP32-S3") : T(name[menu_kind ? i : i + 1]));
 }
 
 static void file_menu(const char *path, const char *name)
 {
-	int sel  = 0, i;
-	menu_bit = is_bit(name);
-	i        = ui_list(name, T("按下：执行　K0：返回"), menu_bit ? 4 : 3, action_item, &sel, 0);
+	struct ui_pos pos = {0, 0};
+	int           i;
+
+	menu_kind = has_ext(name, ".bit") ? BIT : has_ext(name, ".bin") ? BIN : PLAIN;
+	i         = ui_list(name, T("按下：执行　K0：返回"), menu_kind ? 4 : 3, action_item, &pos, 0);
 	if (i < 0)
 		return;
-	switch (menu_bit ? i : i + 1) {
+	switch (menu_kind ? i : i + 1) {
 	case 0:
-		run_bitstream(path);
+		if (menu_kind == BIT)
+			run_bitstream(path);
+		else
+			esp32_burn(path, false);
 		break;
 	case 1:
 		view_text(path, name);
@@ -115,7 +120,10 @@ void app_files(void)
 {
 	static char path[PATH_MAX_LEN];
 	static char name[FF_LFN_BUF + 1];
-	int         sel = 0;
+	/* 进入下级目录时记下各级的位置，返回时光标回到屏上原处 */
+	static struct ui_pos levels[32];
+	int                  depth = 0;
+	struct ui_pos        pos   = {0, 0};
 
 	if (!fs_mount())
 		return;
@@ -123,20 +131,21 @@ void app_files(void)
 
 	for (;;) {
 		bool truncated;
-		int  n = dir_read(path, false, &truncated), i, len;
+		int  n = dir_read(path, NULL, &truncated), i, len;
 
 		if (n < 0) { /* 卡被拔出等：重新挂载，回到根目录 */
 			if (!fs_mount())
 				return;
 			strcpy(path, "/");
-			sel = 0;
+			pos   = (struct ui_pos){0, 0};
+			depth = 0;
 			continue;
 		}
 		i = ui_list(path,
 		            n == 0      ? T("空目录　K0：上一级")
 		            : truncated ? T("只列出前 512 项　K0：上一级")
 		                        : T("按下：打开　K0：上一级"),
-		            n, entry_item, &sel, 0);
+		            n, entry_item, &pos, 0);
 		len = strlen(path);
 		if (i < 0) {
 			char *slash = strrchr(path, '/');
@@ -145,11 +154,11 @@ void app_files(void)
 			/* 回到上一级，光标停在刚离开的目录上 */
 			strcpy(name, slash + 1);
 			slash[slash == path] = 0;
-			n   = dir_read(path, false, &truncated);
-			sel = 0;
+			n   = dir_read(path, NULL, &truncated);
+			pos = --depth < 32 ? levels[depth] : (struct ui_pos){0, 0};
 			for (int k = 0; k < n; k++)
 				if (!strcmp(dir_list[k]->name, name))
-					sel = k;
+					pos.sel = k;
 			continue;
 		}
 		strcpy(name, dir_list[i]->name);
@@ -158,7 +167,10 @@ void app_files(void)
 			continue;
 		}
 		if (dir_list[i]->dir) {
-			sel = 0;
+			if (depth < 32)
+				levels[depth] = pos;
+			depth++;
+			pos = (struct ui_pos){0, 0};
 		} else {
 			file_menu(path, name);
 			path[len] = 0;

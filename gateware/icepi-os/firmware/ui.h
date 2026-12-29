@@ -35,12 +35,22 @@ void ui_frame(const char *title, const char *hint); /* 清屏，画居中的标�
 /* 填写第 i 行的左右两列文字，缓冲区已清零 */
 typedef void (*ui_item_fn)(int i, char *left, char *right);
 
+/* 选中的行和屏上第一行。调用者留着它再次调用，选中行就还在屏上原来的位置 */
+struct ui_pos {
+	int  sel, first;
+	bool poll; /* 每隔 refresh_ms 返回一次 UI_REFRESH，给行数会变的列表用 */
+};
+#define UI_REFRESH -2
+
 /* 返回选中的行号，按返回键得 -1。refresh_ms 不为 0 时定时重画 */
-int ui_list(const char *title, const char *hint, int count, ui_item_fn item, int *sel,
+int ui_list(const char *title, const char *hint, int count, ui_item_fn item, struct ui_pos *pos,
             uint32_t refresh_ms);
 
+void ui_message(const char *title, const char *text); /* 只显示一行，不等待 */
 void ui_text(const char *title, const char *text); /* 可滚动的文本页 */
 bool ui_confirm(const char *title, const char *text);
+/* 用旋钮输入 ASCII 文字，改写 buf（size 含结尾的 0）。取消返回 false，buf 不变 */
+bool ui_input(const char *title, char *buf, int size);
 void ui_progress(const char *title, const char *text, uint32_t done, uint32_t total);
 
 #endif

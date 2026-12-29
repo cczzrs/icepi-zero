@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""icepi-os 的 SoC：LiteX Icepi Zero 基础 SoC + Flash + SD 卡 + 屏 + 旋钮 + 重载引脚。"""
+"""icepi-os 的 SoC：LiteX Icepi Zero 基础 SoC + Flash + SD 卡 + 屏 + 旋钮 + USB 主机 + 重载引脚。"""
 
 import os
 
 from migen import *
 
 from litex.build.generic_platform import *
+from litex.soc.cores.clock import ECP5PLL
 from litex.soc.cores.gpio import GPIOOut
 from litex.soc.cores.pwm import PWM
 from litex.soc.integration.builder import Builder
@@ -19,6 +20,7 @@ from litex_boards.targets.icepi_zero import BaseSoC
 
 from encoder import Encoder
 from lcd import LCD
+from usbhost import USBHost
 
 # Flash 分区；firmware/hal.h 有同样的数值，不一致时固件编译报错
 FLASH_FIRMWARE = 0x200000
@@ -64,6 +66,10 @@ def add_peripherals(soc):
     # 平时主动输出高电平：只靠上拉时，刷屏的干扰会经飞线误触发重启（2026-12-27 实测）
     soc.programn = GPIOOut(soc.platform.request("programn"), reset=1)
 
+    soc.usbhost = USBHost()
+    for i in range(2):
+        soc.usbhost.connect(i, soc.platform.request("usb", i))
+
     flash = soc.bus.regions["spiflash"].origin
     soc.add_constant("FLASH_BOOT_ADDRESS", flash + FLASH_FIRMWARE)
     soc.add_constant("FLASH_APP",          FLASH_APP)
@@ -75,6 +81,10 @@ class OSSoC(BaseSoC):
     def __init__(self, **kwargs):
         BaseSoC.__init__(self, **kwargs)
         self.platform.add_extension(_io)
+        self.cd_usb  = ClockDomain()
+        self.usb_pll = ECP5PLL()
+        self.usb_pll.register_clkin(self.crg.pll.clkin, 50e6)
+        self.usb_pll.create_clkout(self.cd_usb, 48e6, margin=0)
         add_peripherals(self)
 
 

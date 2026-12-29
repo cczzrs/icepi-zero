@@ -7,7 +7,7 @@ PY := $(LITEX)/venv/bin/python3
 PORT ?= $(firstword $(wildcard /dev/cu.usbserial-* /dev/ttyUSB*))
 BIT  := build/gateware/icepi_zero.bit
 FBI  := build/firmware/firmware.fbi
-SOC  := soc.py lcd.py encoder.py
+SOC  := soc.py lcd.py encoder.py usbhost.py
 
 all: build
 
@@ -42,6 +42,21 @@ install: build
 put:
 	$(PY) tools/put.py --port $(PORT) $(if $(FORCE),-f) $(FILES)
 
+# ESP32-S3 的配套程序，合成一个从 0 地址写起的文件。需要 PlatformIO
+PIO := $(HOME)/.platformio
+agent:
+	$(PIO)/penv/bin/pio run -d esp32
+	mkdir -p build
+	cd esp32/.pio/build/agent && $(PIO)/penv/bin/python $(PIO)/packages/tool-esptoolpy/esptool.py \
+		--chip esp32s3 merge_bin -o $(CURDIR)/build/icepi-agent.bin --flash_mode dio --flash_freq 80m --flash_size 4MB \
+		0x0 bootloader.bin 0x8000 partitions.bin 0x10000 firmware.bin \
+		0xe000 $(PIO)/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin
+
+# 发布用的系统镜像，放在 build/release；版本在 VERSION 文件里
+export OS_VERSION := $(shell cat VERSION)
+release: build agent
+	$(PY) tools/mkrelease.py $(OS_VERSION) $(BIT) $(FBI) build/icepi-agent.bin build/release
+
 # 模块仿真、固件在电脑端运行、USB 传文件、整机仿真；共约 1.5 分钟
 test: build
 	$(PY) test/test_hw.py
@@ -52,4 +67,4 @@ test: build
 clean:
 	rm -rf build
 
-.PHONY: all firmware build debug install put test clean
+.PHONY: all firmware build debug install put agent release test clean
