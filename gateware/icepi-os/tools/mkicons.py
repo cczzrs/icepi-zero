@@ -15,7 +15,7 @@ import resvg_py
 from PIL import Image
 
 ROOT  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-ICONS = ["settings", "files", "hardware", "programs"]
+ICONS = ["settings", "files", "hardware", "programs", "monitor"]
 SIZES = range(40, 69, 4)
 
 

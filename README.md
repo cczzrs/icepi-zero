@@ -29,8 +29,9 @@
 | 应用 | 能做什么 |
 |---|---|
 | 系统设置 | 界面语言（14 种）、亮度、屏幕旋转 180°、反色、旋钮方向、时区、首页图标是否放大，断电不丢 |
-| 文件管理 | 先选地址（Icepi Zero、ESP32-S3、USB 移动硬盘、局域网里的共享主机），再选存储位置（Flash、SDRAM、TF Card），列出名称、大小、最后更新日期；能打开 PNG、JPEG 图像和文本（`.txt`、`.md` 等），SD 卡上的文件还能删除 |
+| 文件管理 | 先选地址（Icepi Zero、ESP32-S3、USB 移动硬盘、局域网里的共享主机），再选存储位置（Flash、SDRAM、TF Card），列出名称、大小、最后更新日期；能打开 PNG、JPEG 图像和文本（`.txt`、`.md` 等），SD 卡和 USB 盘上的文件还能删除、互相复制 |
 | 硬件资源 | 设备列表，选中看详情：Icepi Zero、显示屏和旋钮、ESP32-S3（烧录、备份、Wi-Fi、引脚、串口）；USB 口上接了别的设备自动多一行 |
+| 监控板 | 看和菜单同时运行的 rom-250（ASCII 与拼音查表电路，来自 [JK 项目](https://github.com/cczzrs/JK)）的状态、内容和自检；把它的文字送到引脚、内存、TF 卡、USB 盘，或用 Wi-Fi 发给浏览器 |
 | 自定义程序 | 列出 SD 卡 `/bit/` 里的比特流，检查、写入、校验后重启进入；“系统镜像”里可以联网下载最新版，更新 Icepi Zero 和 ESP32-S3 |
 
 不用拔卡也能传文件：菜单运行时，电脑上一条命令就把文件经 USB 写进板上的 SD 卡，100 KB 约 3 秒。
@@ -76,7 +77,7 @@ Icepi Zero v1.3，树莓派 Zero 大小的开源 FPGA 开发板，由 [cheyao](h
 - **硬件逻辑**：[LiteX](https://github.com/enjoy-digital/litex) 搭的 SoC，自己写了屏幕输出、旋钮解码和 USB 主机三个模块。
 - **固件**：C 语言，含界面、SD 卡驱动和 USB 传文件，字库来自 GNU Unifont 和 Noto。
 - **切换比特流**：系统自己占 Flash 开头，选中的比特流写到单独的程序区，互不覆盖，切换失败也能断电返回。
-- **测试**：93 项，包括在电脑上直接运行固件，以及用真实 SoC 逻辑加屏、SD 卡、Flash 模型的整机仿真。
+- **测试**：118 项，包括在电脑上直接运行固件，以及用真实 SoC 逻辑加屏、SD 卡、Flash 模型的整机仿真。
 
 构建、烧录、加应用的方法都在 [gateware/icepi-os/README.md](gateware/icepi-os/README.md)。
 

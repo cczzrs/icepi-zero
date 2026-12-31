@@ -24,7 +24,8 @@ from litex.soc.integration.builder import Builder
 from litex.soc.integration.common import get_mem_data
 from litex.soc.integration.soc_core import SoCCore
 
-from soc import add_peripherals
+from rom250 import ROM250
+from soc import add_peripherals, add_rom250
 
 _io = [
     ("sys_clk", 0, Pins(1)),
@@ -41,7 +42,13 @@ _io = [
     ("spisdcard", 0, Subsignal("clk", Pins(1)), Subsignal("cs_n", Pins(1)),
                      Subsignal("mosi", Pins(1)), Subsignal("miso", Pins(1))),
     ("user_led", 0, Pins(5)),
+    ("romout", 0, Subsignal("c0", Pins(1)), Subsignal("c1", Pins(1)), Subsignal("d", Pins(1))),
 ]
+
+
+RAM_SIZE  = 0x800000
+RING_SIZE = 0x40000  # 小一些，录制时要转很多圈
+RING_BASE = 0x40000000 + RAM_SIZE - 0x100000 - RING_SIZE
 
 
 class SimSoC(SoCCore):
@@ -50,10 +57,16 @@ class SimSoC(SoCCore):
         # 时钟常数取 1 MHz：毫秒级等待缩短 50 倍，其余行为不变
         SoCCore.__init__(self, platform, int(1e6), uart_name="stub",
             integrated_rom_size=0, cpu_reset_address=0x40000000,
-            integrated_main_ram_size=0x400000, integrated_main_ram_init=main_ram_init)
+            integrated_main_ram_size=RAM_SIZE, integrated_main_ram_init=main_ram_init)
         self.crg = CRG(platform.request("sys_clk"), platform.request("sys_rst"))
         self.cd_usb = ClockDomain()  # 没有接设备，时钟快慢无所谓
         self.comb += self.cd_usb.clk.eq(ClockSignal("sys")), self.cd_usb.rst.eq(ResetSignal("sys"))
+        # rom-250 与监控板用同一个时钟；200 MHz 的情形见 test_rommon.py
+        self.cd_rom = ClockDomain(reset_less=True)
+        self.comb += self.cd_rom.clk.eq(ClockSignal("sys"))
+        self.rom250 = ROM250(platform, self.sys_clk_freq, ratio=1, ring=RING_BASE, ring_size=RING_SIZE)
+        add_rom250(self, RING_BASE, RING_SIZE)
+        self.comb += platform.request("romout").eq(self.rom250.out)  # 引脚单元的双沿输出由 sim.cpp 代替
         self.leds = LedChaser(platform.request("user_led"), self.sys_clk_freq)
         add_peripherals(self)
 

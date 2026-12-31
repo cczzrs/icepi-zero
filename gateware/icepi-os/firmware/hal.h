@@ -45,6 +45,14 @@ int  hal_uart_read(void); /* 没有数据返回 -1 */
 void hal_uart_write(const char *s, int n);
 void hal_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* 监控板（rom250/rommon.v）：rom-250 的一切都从它读，系统不直接碰 rom-250 */
+void     hal_mon_snap(void);        /* 把全部状态存成同一时刻的快照 */
+uint32_t hal_mon_read(int reg);
+void     hal_mon_write(int reg, uint32_t value);
+/* 监控板写文字的环形内存：大小，和第 pos 个字节所在的位置。到末尾就不连续了，要分两次取 */
+uint32_t       hal_ring_size(void);
+const uint8_t *hal_ring(uint32_t pos);
+
 /* USB 主机，两个口（丝印 1、2），每次用一个，见 usbhost.py */
 int  hal_usb_line(int port); /* bit0 D+，bit1 D−。D+ 为高说明接了全速设备 */
 void hal_usb_ctrl(int port, bool sof, bool reset); /* sof：每 1 ms 发心跳包；reset：拉低总线 */
@@ -57,7 +65,7 @@ int  hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68
 uint8_t *hal_fast(void);
 
 uint32_t hal_ram_used(void); /* 固件的程序和数据占用的 SDRAM 字节数，从 SDRAM 开头算起 */
-void    *hal_spare(uint32_t *size); /* 其余的 SDRAM，不含栈；内容不保留 */
+void    *hal_spare(uint32_t *size); /* 其余的 SDRAM，不含栈和监控板的环形内存；内容不保留 */
 
 void hal_reboot(void); /* 拉低 PROGRAMN；1 秒后仍返回说明没有重启 */
 

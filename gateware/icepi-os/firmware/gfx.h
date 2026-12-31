@@ -21,7 +21,7 @@ void gfx_rect(int x, int y, int w, int h, uint16_t color);
 void gfx_text(int x, int y, int max_w, const char *s, uint16_t color, int scale);
 /* 线条图标，由 tools/mkicons.py 从 SVG 生成。size 是 ICON_MIN 到 ICON_MAX，步长 ICON_STEP。
  * 边缘与已有的底色混合 */
-enum { ICON_SETTINGS, ICON_FILES, ICON_HARDWARE, ICON_PROGRAMS };
+enum { ICON_SETTINGS, ICON_FILES, ICON_HARDWARE, ICON_PROGRAMS, ICON_MONITOR };
 #define ICON_MIN  40
 #define ICON_MAX  68
 #define ICON_STEP 4

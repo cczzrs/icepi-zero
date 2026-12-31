@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""icepi-os 的 SoC：LiteX Icepi Zero 基础 SoC + Flash + SD 卡 + 屏 + 旋钮 + USB 主机 + 重载引脚。"""
+"""icepi-os 的 SoC：LiteX Icepi Zero 基础 SoC + Flash + SD 卡 + 屏 + 旋钮 + USB 主机 + 重载引脚 + rom-250 和监控板。"""
 
 import os
 
 from migen import *
 
 from litex.build.generic_platform import *
+from litex.build.io import DDROutput
 from litex.soc.cores.clock import ECP5PLL
 from litex.soc.cores.gpio import GPIOOut
 from litex.soc.cores.pwm import PWM
@@ -20,6 +21,7 @@ from litex_boards.targets.icepi_zero import BaseSoC
 
 from encoder import Encoder
 from lcd import LCD
+from rom250 import ROM250
 from usbhost import USBHost
 
 # Flash 分区；firmware/hal.h 有同样的数值，不一致时固件编译报错
@@ -27,6 +29,10 @@ FLASH_FIRMWARE = 0x200000
 FLASH_APP      = 0x400000
 FLASH_APP_SIZE = 0x200000
 FLASH_SETTINGS = 0xFF0000
+
+# SDRAM 末尾 128 KB 是栈，前面 1 MB 对齐处留 8 MB 给监控板写文字
+RING_SIZE = 0x800000
+RING_BASE = 0x40000000 + 0x2000000 - 0x100000 - RING_SIZE
 
 # 注释里是 40 脚排针号
 _io = [
@@ -45,6 +51,13 @@ _io = [
         Subsignal("push", Pins("L2")),  # 19
         Subsignal("k0",   Pins("D4")),  # 37
         IOStandard("LVCMOS33"), Misc("PULLMODE=UP"),
+    ),
+    # 监控板的两线输出。10 夹在中间，固定低电平，隔开时钟和数据
+    ("romout", 0,
+        Subsignal("clk", Pins("P1")),  # 8
+        Subsignal("gnd", Pins("N1")),  # 10
+        Subsignal("d",   Pins("N4")),  # 12
+        IOStandard("LVCMOS33"), Misc("DRIVE=8"), Misc("SLEWRATE=SLOW"),
     ),
     # 38，飞线经串联电阻接 PROGRAMN
     ("programn", 0, Pins("F1"), IOStandard("LVCMOS33"), Misc("PULLMODE=UP")),
@@ -77,6 +90,13 @@ def add_peripherals(soc):
     soc.add_constant("FLASH_SETTINGS",     FLASH_SETTINGS)
 
 
+def add_rom250(soc, ring, ring_size):
+    """监控板写内存的总线口，和固件要用的常数；test/sim_soc.py 也用它。"""
+    soc.bus.add_master(name="rom250", master=soc.rom250.bus)
+    soc.add_constant("ROM_RING_BASE", ring)
+    soc.add_constant("ROM_RING_SIZE", ring_size)
+
+
 class OSSoC(BaseSoC):
     def __init__(self, **kwargs):
         BaseSoC.__init__(self, **kwargs)
@@ -85,6 +105,17 @@ class OSSoC(BaseSoC):
         self.usb_pll = ECP5PLL()
         self.usb_pll.register_clkin(self.crg.pll.clkin, 50e6)
         self.usb_pll.create_clkout(self.cd_usb, 48e6, margin=0)
+        # rom-250 的 200 MHz 取自系统 PLL 的空余输出：两个 PLL 都已用上。VCO 是 800 MHz，不影响系统时钟
+        self.cd_rom = ClockDomain(reset_less=True)
+        self.crg.pll.create_clkout(self.cd_rom, 200e6, margin=0, with_reset=False)
+        self.rom250 = ROM250(self.platform, self.sys_clk_freq, ratio=4, ring=RING_BASE, ring_size=RING_SIZE,
+                             locked=self.crg.pll.locked)
+        add_rom250(self, RING_BASE, RING_SIZE)
+        # 时钟和数据都由引脚单元送出，同时到引脚
+        pads = self.platform.request("romout")
+        self.specials += DDROutput(self.rom250.out.c0, self.rom250.out.c1, pads.clk)
+        self.specials += DDROutput(self.rom250.out.d, self.rom250.out.d, pads.d)
+        self.comb += pads.gnd.eq(0)
         add_peripherals(self)
 
 

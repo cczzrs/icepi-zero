@@ -27,7 +27,25 @@ class LCD(LiteXModule):
         # # #
 
         # DMA：length 写入后启动，全部像素移出后自动停止
-        self.dma = dma = WishboneDMAReader(bus, with_byteswap=False)
+        # 地址先存一拍再上总线：算地址的加法器和整条总线分在两拍，否则是全系统最慢的路径
+        mem = wishbone.Interface(data_width=32, adr_width=30, addressing="word", mode="r")
+        self.sync += [
+            If(bus.stb,
+                bus.stb.eq(~bus.ack)
+            ).Else(
+                bus.stb.eq(mem.stb & mem.cyc)
+            ),
+            If(~bus.stb,
+                bus.adr.eq(mem.adr)
+            )
+        ]
+        self.comb += [
+            bus.cyc.eq(bus.stb),
+            bus.sel.eq(0b1111),
+            mem.ack.eq(bus.ack),
+            mem.dat_r.eq(bus.dat_r),
+        ]
+        self.dma = dma = WishboneDMAReader(mem, with_byteswap=False)
         dma.add_ctrl()
         run = Signal()
         self.comb += [

@@ -1,6 +1,8 @@
-/* 接在 1 号 USB 口上的移动硬盘，内容是镜像文件，只读：收到写命令就报错。
+/* 接在 1 号 USB 口上的移动硬盘，内容是镜像文件。写进去的先放在缓存里，收到 SYNCHRONIZE CACHE 才写进镜像，
+ * 所以固件忘了同步就会丢内容。
  *
  * FW_DISK=文件；FW_DISK_ERRORS=N 每 N 次传输出一次错；FW_DISK_EMPTY=1 像没插卡的读卡器。
+ * FW_DISK_RO=1 写保护；FW_DISK_NOSYNC=1 没有缓存，也不认识 SYNCHRONIZE CACHE；FW_DISK_FAIL=N 写了 N 个扇区后写不进去。
  * 脚本里的 U 拔掉或插上它。
  */
 #include <stdio.h>
@@ -19,6 +21,11 @@ static uint8_t  ctl[64], data[65536 + 13]; /* data：等主机取走的内容，
 static uint32_t ctl_len, ctl_pos, data_len, data_pos, split; /* split：状态从哪里起，单独成包 */
 static bool     ctl_toggle;
 static uint8_t  sense[18];
+static uint8_t *cache;                          /* 整张盘的当前内容；和镜像不同的部分在 dirty 里 */
+static bool    *dirty, readonly, nosync;
+static long     fail_after = -1;
+static uint32_t in_sector, in_left, in_pos;     /* 正在收主机写来的数据 */
+static uint8_t  in_tag[4], in_data[65536];
 
 static void fail(const char *what)
 {
@@ -30,11 +37,20 @@ bool disk_model_open(void)
 {
 	if (!getenv("FW_DISK"))
 		return false;
-	image = fopen(getenv("FW_DISK"), "rb");
+	image = fopen(getenv("FW_DISK"), "r+b");
 	fseeko(image, 0, SEEK_END);
 	sectors = ftello(image) / 512;
 	errors  = getenv("FW_DISK_ERRORS") ? atoi(getenv("FW_DISK_ERRORS")) : 0;
 	empty   = getenv("FW_DISK_EMPTY");
+	readonly = getenv("FW_DISK_RO");
+	nosync   = getenv("FW_DISK_NOSYNC");
+	if (getenv("FW_DISK_FAIL"))
+		fail_after = atol(getenv("FW_DISK_FAIL"));
+	cache = malloc((size_t)sectors * 512);
+	dirty = calloc(sectors, 1);
+	rewind(image);
+	if (fread(cache, 512, sectors, image) != sectors)
+		fail("镜像读错");
 	return true;
 }
 
@@ -42,6 +58,7 @@ void disk_model_reset(void)
 {
 	address = next_address = 0;
 	configured = halted = false;
+	in_left = in_pos = 0;
 	attention           = true; /* 复位后第一条命令失败，取走原因后才正常 */
 	data_len = data_pos = 0;
 }
@@ -85,13 +102,62 @@ static void setup(const uint8_t *p)
 		ctl_len = len;
 }
 
+static void flush_cache(void)
+{
+	for (uint32_t i = 0; i < sectors; i++)
+		if (dirty[i]) {
+			fseeko(image, (off_t)i * 512, SEEK_SET);
+			fwrite(cache + (size_t)i * 512, 512, 1, image);
+			dirty[i] = false;
+		}
+	fflush(image);
+}
+
+static void status(const uint8_t *tag, bool ok, uint32_t want)
+{
+	halted = !ok && want;
+	split  = data_len;
+	memcpy(data + data_len, "USBS", 4);
+	memcpy(data + data_len + 4, tag, 4);
+	memset(data + data_len + 8, 0, 4);
+	data[data_len + 12] = !ok;
+	data_len += 13;
+}
+
+/* 主机写来的数据 */
+static void incoming(const uint8_t *p, int len)
+{
+	uint32_t n = in_pos / 512;
+
+	if (len != (int)(in_left < 64 ? in_left : 64))
+		fail("写的数据包长度不对");
+	memcpy(in_data + in_pos, p, len);
+	in_pos += len;
+	if (in_left -= len)
+		return;
+	n = in_pos / 512;
+	data_len = data_pos = 0;
+	if (readonly || (fail_after >= 0 && (fail_after -= n) < 0)) {
+		readonly = true; /* 从此一直写不进去 */
+		memset(sense, 0, sizeof(sense));
+		sense[2] = 7, sense[12] = 0x27;
+		status(in_tag, false, 0);
+		return;
+	}
+	memcpy(cache + (size_t)in_sector * 512, in_data, in_pos);
+	memset(dirty + in_sector, 1, n);
+	if (nosync)
+		flush_cache();
+	status(in_tag, true, 0);
+}
+
 static void command(const uint8_t *p, int len)
 {
 	uint32_t       want, sector, count;
 	const uint8_t *c    = p + 15;
 	bool           ok   = true;
 
-	if (len != 31 || memcmp(p, "USBC", 4) || p[12] != 0x80 || p[13])
+	if (len != 31 || memcmp(p, "USBC", 4) || (p[12] != 0x80 && c[0] != 0x2A) || p[13])
 		fail("命令包不对");
 	if (data_pos < data_len)
 		fail("上一条命令的内容还没取完");
@@ -123,21 +189,31 @@ static void command(const uint8_t *p, int len)
 			count  = c[7] << 8 | c[8];
 			if (!count || count > 128 || sector >= sectors || count > sectors - sector)
 				fail("读的范围不对");
-			fseeko(image, (off_t)sector * 512, SEEK_SET);
-			data_len = fread(data, 1, count * 512, image);
+			memcpy(data, cache + (size_t)sector * 512, data_len = count * 512);
+			break;
+		case 0x2A:
+			sector = (uint32_t)c[2] << 24 | c[3] << 16 | c[4] << 8 | c[5];
+			count  = c[7] << 8 | c[8];
+			if (!count || count > 128 || sector >= sectors || count > sectors - sector || p[12] || want != count * 512)
+				fail("写的范围不对");
+			in_sector = sector; /* 数据收完才答状态 */
+			in_left   = want;
+			in_pos    = 0;
+			memcpy(in_tag, p + 4, 4);
+			return;
+		case 0x35:
+			memset(sense, 0, sizeof(sense));
+			sense[2] = 5, sense[12] = 0x20;
+			ok = !nosync;
+			if (ok)
+				flush_cache();
 			break;
 		default: fail("不该发的命令");
 		}
 	}
 	if (ok && data_len != want)
 		fail("要的长度不对");
-	halted = !ok && want;
-	split  = data_len;
-	memcpy(data + data_len, "USBS", 4);
-	memcpy(data + data_len + 4, p + 4, 4);
-	memset(data + data_len + 8, 0, 4);
-	data[data_len + 12] = !ok;
-	data_len += 13;
+	status(p + 4, ok, want);
 }
 
 static int packet(uint8_t *reply, bool toggle, const uint8_t *p, int n)
@@ -174,7 +250,10 @@ int disk_model_xfer(int pid, int addr, int ep, const uint8_t *out, int len, uint
 	if (pid != IN) {
 		if (toggle == toggle_out) {
 			toggle_out = !toggle_out;
-			command(out + 1, len);
+			if (in_left)
+				incoming(out + 1, len);
+			else
+				command(out + 1, len);
 		}
 		return drop ? 0 : 1; /* 收下了，但主机没收到应答 */
 	}

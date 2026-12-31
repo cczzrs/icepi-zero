@@ -563,9 +563,14 @@ static void backup_page(void)
 	ui_text(T("备份程序"), error ? error : text);
 }
 
+bool esp32_ready(void)
+{
+	return attach(0) && need_agent();
+}
+
 bool esp32_online(void)
 {
-	if (!attach(0) || !need_agent())
+	if (!esp32_ready())
 		return false;
 	if (version < 2) {
 		ui_text(TITLE, T("配套程序太旧，不能下载。\n请在“烧录程序”里写入新的 icepi-agent.bin。"));

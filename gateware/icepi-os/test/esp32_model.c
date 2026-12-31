@@ -1,9 +1,10 @@
 /* 接在 2 号 USB 口上的 ESP32-S3：USB 设备、芯片自带的下载程序、配套程序。
  *
  * 环境变量 FW_ESP=文件：接上设备，文件是它的 1 MB Flash（结束时写回）；
- *   Flash 里有 "icepi-agent 4 1.0.0" 这样的字样时，正常启动后运行配套程序，否则不应答。
+ *   Flash 里有 "icepi-agent 5 1.0.0" 这样的字样时，正常启动后运行配套程序，否则不应答。
  * FW_RELEASE=目录：@get 从这里取文件，代替 GitHub；FW_RELEASE_CUT=N 每个文件发到第 N 字节就断。
  * FW_NET=目录：局域网里的共享主机，第一级是 IP，下面是共享名；名为 denied 的共享要密码。FW_TIME：@time 的应答。
+ * FW_HTTP=端口：@serve 用真实的 esp32/src/serve.cpp 在本机开网页（见 test/arduino）。
  * FW_ESP_ID=vid:pid 换成别的 USB 设备；FW_ESP_ERRORS=N 每 N 次传输出一次错。
  * FW_USB1=full 或 low：1 号口上另有一个全速或低速设备。脚本里的 U 插上或拔掉它。
  * FW_DISK=文件：1 号口上是移动硬盘，见 disk_model.c。
@@ -284,6 +285,22 @@ static void rom_byte(uint8_t c)
 static char line[1200], wifi_name[80], pin_mode[49];
 static int  line_len, echo_left;
 
+extern const char *glue_start(const char *kind, const char *name, const char *pass, char ip[16]);
+extern void        glue_stop(void), glue_poll(void), glue_done(void);
+extern bool        glue_client(void), glue_send(const uint8_t *p, int n);
+static uint8_t     feed[4096];
+static int         feed_size, feed_left;
+
+bool model_wifi_on(void) { return *wifi_name; }
+
+static void unhex(const char *s, char *out)
+{
+	unsigned v;
+	for (; sscanf(s, "%2x", &v) == 1; s += 2)
+		*out++ = v;
+	*out = 0;
+}
+
 static void say(const char *fmt, ...)
 {
 	char    s[1024];
@@ -394,6 +411,29 @@ static void agent_command(void)
 	} else if (sscanf(line, "@pin %d %c", &p, &m) == 2 && p < 19) {
 		pin_mode[p] = m;
 		printf("PIN %d %c\n", p, m);
+	} else if (!strncmp(line, "@serve ", 7)) {
+		char        kind[8], ip[16], ssid[80], word[140];
+		const char *error;
+		name[0] = pass[0] = 0;
+		sscanf(line, "@serve %7s %79s %139s", kind, name, pass);
+		unhex(name, ssid);
+		unhex(pass, word);
+		if ((error = glue_start(kind, ssid, word, ip))) {
+			say("@err %s", error);
+			return;
+		}
+		say("@serve %s", ip);
+	} else if (!strcmp(line, "@client")) {
+		say("@client %d", glue_client());
+	} else if (sscanf(line, "@feed %d", &feed_size) == 1) {
+		if (feed_size < 1 || feed_size > (int)sizeof(feed))
+			fail("@feed 的长度不对");
+		feed_left = feed_size;
+		return; /* 收完才答 */
+	} else if (!strcmp(line, "@done")) {
+		glue_done();
+	} else if (!strcmp(line, "@unserve")) {
+		glue_stop();
 	} else if (sscanf(line, "@echo %d", &echo_left) == 1) {
 		return; /* 收完才答 ok */
 	} else if (!strncmp(line, "@get ", 5)) {
@@ -437,7 +477,11 @@ static void agent_command(void)
 
 static void model_byte(uint8_t c)
 {
-	if (echo_left) {
+	if (feed_left) {
+		feed[feed_size - feed_left] = c;
+		if (!--feed_left)
+			say(glue_send(feed, feed_size) ? "@ok" : "@err closed");
+	} else if (echo_left) {
 		if (corrupt)
 			c ^= 1;
 		corrupt = false;
@@ -486,7 +530,7 @@ static void set_lines(int v)
 		rom      = want_rom;
 		attached = in_frame = false;
 		agent    = memmem(flash, SIZE, "icepi-agent", 11);
-		line_len = tx_len = tx_pos = echo_left = 0;
+		line_len = tx_len = tx_pos = echo_left = feed_left = 0;
 		wifi_name[0]              = 0;
 		memset(pin_mode, 0, sizeof(pin_mode));
 		printf("ESP reset %s\n", rom ? "ROM" : "APP");
@@ -544,6 +588,8 @@ extern void hal_host_busy(void);
 int hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68])
 {
 	hal_host_busy();
+	if (getenv("FW_HTTP"))
+		glue_poll();
 	uint32_t v = token >> 8 & 0x7FF, crc = 0x1F;
 	int      ep = v >> 7, pid_ = token & 0xFF, len = n - 3;
 	bool     drop = errors && ++transfers % errors == 0, toggle;

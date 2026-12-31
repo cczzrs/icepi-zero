@@ -12,6 +12,7 @@
 #include "lang.h"
 #include "resources.h"
 #include "settings.h"
+#include "store.h"
 #include "ui.h"
 #include "usbhost.h"
 
@@ -217,18 +218,64 @@ static void delete_file(const char *path, const char *name)
 		return;
 	r = f_unlink(path);
 	if (r != FR_OK)
-		ui_text(T("删除文件"), r == FR_DENIED ? T("没有删除：文件是只读的。") : T("删除失败。请检查 SD 卡。"));
+		ui_text(T("删除文件"), r == FR_DENIED ? T("没有删除：文件是只读的。") : ON_USB(path) ? T("删除失败。请检查 USB 盘。") : T("删除失败。请检查 SD 卡。"));
 }
 
-static enum action { RUN, BURN, IMAGE, TEXT, INFO, DELETE } actions[4];
+static bool copying(uint32_t done, uint32_t total)
+{
+	ui_progress(T("复制"), T("正在读回校验…"), done, total);
+	return true;
+}
+
+/* 复制到另一张盘的根目录，同名的不覆盖 */
+static void copy_file(const char *from, const struct entry *e)
+{
+	static char    to[PATH_MAX_LEN];
+	const bool     usb = !ON_USB(from); /* 目的地 */
+	const char    *error;
+	const uint8_t *data;
+	uint32_t       done = 0, sectors;
+	char           name[60];
+	bool           verified;
+	int            n;
+
+	if (e->size > 0xFFFFFFFF) {
+		ui_text(T("复制"), T("超过 4 GB 的文件不能复制。"));
+		return;
+	}
+	ui_message(T("复制"), T("正在读取…"));
+	if (usb ? fs_mount_usb(name, sizeof(name), &sectors) <= 0 : !fs_try_mount()) {
+		ui_text(T("复制"), usb ? T("读取失败。请检查 USB 盘。") : T("读取失败。请检查 SD 卡。"));
+		return;
+	}
+	snprintf(to, sizeof(to), "%s/%s", usb ? USB_ROOT : "", e->name);
+	if (!(error = src_open(NULL, from, 0xFFFFFFFF))) {
+		error = store_open(to);
+		while (!error && (n = src_read(&data))) {
+			ui_progress(T("复制"), e->name, done, e->size);
+			error = store_write(data, n);
+			done += n;
+		}
+		if (!error && src.left)
+			error = read_error(NULL, from);
+		src_close();
+		if (!error)
+			error = store_finish(true, copying, &verified);
+		if (error)
+			store_abort();
+	}
+	ui_text(T("复制"), error ? error : usb ? T("已复制到 USB 盘的根目录，并读回校验。") : T("已复制到 TF 卡的根目录，并读回校验。"));
+}
+
+static enum action { RUN, BURN, IMAGE, TEXT, INFO, DELETE, TO_USB, TO_SD } actions[5];
 
 static void action_item(int i, char *left, char *right)
 {
-	static const char *const name[] = {"运行（重启进入）", "烧录到 ESP32-S3", "查看图像", "查看文本", "属性", "删除"};
+	static const char *const name[] = {"运行（重启进入）", "烧录到 ESP32-S3", "查看图像", "查看文本", "属性", "删除", "复制到 USB 盘", "复制到 TF 卡"};
 	strcpy(left, T(name[actions[i]]));
 }
 
-/* 只有 SD 卡上的文件能运行、烧录和删除，其他的只能看。place 是给人看的完整路径 */
+/* 只有 SD 卡上的文件能运行和烧录；SD 卡和 USB 盘上的能复制、删除；网络上的只能看。place 是给人看的完整路径 */
 static void file_menu(const char *ip, const char *path, const char *place, const struct entry *e)
 {
 	struct ui_pos pos = {0, 0};
@@ -241,8 +288,10 @@ static void file_menu(const char *ip, const char *path, const char *place, const
 		actions[n++] = BURN;
 	actions[n++] = has_ext(e->name, ".png") || has_ext(e->name, ".jpg") || has_ext(e->name, ".jpeg") ? IMAGE : TEXT;
 	actions[n++] = INFO;
-	if (card)
+	if (!ip) {
 		actions[n++] = DELETE;
+		actions[n++] = card ? TO_USB : TO_SD;
+	}
 	i = ui_list(e->name, T("按下：执行　K0：返回"), n, action_item, &pos, 0);
 	if (i < 0)
 		return;
@@ -252,6 +301,8 @@ static void file_menu(const char *ip, const char *path, const char *place, const
 	case IMAGE: view_image(ip, path, e); break;
 	case TEXT: view_text(ip, path, e); break;
 	case INFO: view_info(place, e); break;
+	case TO_USB:
+	case TO_SD: copy_file(path, e); break;
 	case DELETE: delete_file(path, e->name); break;
 	}
 }
@@ -499,8 +550,9 @@ static void show_sdram(void)
 
 	add(0, T("系统固件"), used - sizeof(fb), now ? now - hal_ms() / 1000 : 0); /* 开机时载入 */
 	add(1, T("屏幕画面"), sizeof(fb), now);
-	add(2, T("空闲"), RES_SDRAM_MB * 1024 * 1024 - used, 0);
-	show("Icepi Zero/SDRAM", 3);
+	add(2, T("录制用的内存"), hal_ring_size(), 0);
+	add(3, T("空闲"), RES_SDRAM_MB * 1024 * 1024 - used - hal_ring_size(), 0);
+	show("Icepi Zero/SDRAM", 4);
 }
 
 /* ---------------------------------------------------------------- 前两级：地址、存储位置 */

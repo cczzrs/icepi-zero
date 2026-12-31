@@ -28,6 +28,8 @@ bool usb_lines(bool dtr, bool rts); /* 串口的 DTR、RTS：ESP32-S3 用它们�
 /* 在两个口上找 USB 盘，复位并启用它。没有返回 false；name 是产品名称，可能为空；
  * sectors 是 512 字节的扇区数，盘读不了（没有介质等）时为 0 */
 bool usb_disk_open(char *name, int size, uint32_t *sectors);
-bool usb_disk_read(uint8_t *buf, uint32_t sector, uint32_t count); /* 没有写的函数：盘上的内容不会被改动 */
+bool usb_disk_read(uint8_t *buf, uint32_t sector, uint32_t count);
+bool usb_disk_write(const uint8_t *buf, uint32_t sector, uint32_t count);
+bool usb_disk_sync(void); /* 让盘把缓存里的内容真正存下 */
 
 #endif

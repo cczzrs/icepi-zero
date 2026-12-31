@@ -10,6 +10,7 @@ void app_settings(void);
 void app_files(void);
 void app_hardware(void);
 void app_programs(void);
+void app_monitor(void);
 void app_system(void); /* 从“自定义程序”进入 */
 
 /* 把 .bit 写入程序区并重启进入；失败或取消时返回 */
@@ -18,6 +19,7 @@ void run_bitstream(const char *path);
 /* 把 ESP32-S3 的 .bin 烧录进去；失败或取消时返回。
  * keep_nvs：保留它存的 Wi-Fi 密码等设置（更新配套程序时用） */
 void esp32_burn(const char *path, bool keep_nvs);
+bool esp32_ready(void); /* 连接配套程序，不管 Wi-Fi；没有时说明原因 */
 bool esp32_online(void); /* 连接配套程序并确认 Wi-Fi 已连上；没连上时先扫描、选网络、输密码 */
 void app_esp32(void); /* 从“硬件资源”进入 */
 

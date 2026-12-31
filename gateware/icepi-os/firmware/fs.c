@@ -15,7 +15,7 @@ static DSTATUS status[2] = {STA_NOINIT, STA_NOINIT};
 
 static DSTATUS disk_init(BYTE drv)
 {
-	status[drv] = drv == USB ? STA_PROTECT : hal_sd_init() ? 0 : STA_NOINIT; /* USB 盘已由 fs_mount_usb 打开 */
+	status[drv] = drv == USB || hal_sd_init() ? 0 : STA_NOINIT; /* USB 盘已由 fs_mount_usb 打开 */
 	return status[drv];
 }
 
@@ -33,14 +33,16 @@ static DRESULT disk_rd(BYTE drv, BYTE *buf, LBA_t sector, UINT count)
 
 static DRESULT disk_wr(BYTE drv, const BYTE *buf, LBA_t sector, UINT count)
 {
-	if (drv == USB)
-		return RES_WRPRT;
-	return hal_sd_write(buf, sector, count) ? RES_OK : RES_ERROR;
+	if (sector + count > 0xFFFFFFFF)
+		return RES_PARERR;
+	return (drv == USB ? usb_disk_write : hal_sd_write)(buf, sector, count) ? RES_OK : RES_ERROR;
 }
 
 static DRESULT disk_ctl(BYTE drv, BYTE cmd, void *buf)
 {
-	return cmd == CTRL_SYNC ? RES_OK : RES_PARERR; /* hal_sd_write 返回时已写完 */
+	if (cmd != CTRL_SYNC)
+		return RES_PARERR;
+	return drv != USB || usb_disk_sync() ? RES_OK : RES_ERROR; /* hal_sd_write 返回时已写完 */
 }
 
 static DISKOPS ops = {disk_init, disk_stat, disk_rd, disk_wr, disk_ctl};

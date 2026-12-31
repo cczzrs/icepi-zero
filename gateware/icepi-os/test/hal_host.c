@@ -2,6 +2,7 @@
  *
  * 用法：fw <SD 镜像> <Flash 镜像> <脚本>      运行固件，镜像会被改写
  *       fw --mkfs <SD 镜像> -                 建 64 MB 的 FAT32 镜像，文件清单来自标准输入
+ *       fw --cat <镜像> <路径>                把镜像里的一个文件写到标准输出；--ls 列出一个目录
  *       fw --mkfs-exfat <镜像> -              建 128 MB 的 exFAT 镜像，分区表是 GPT
  *
  * 脚本是空格分隔的操作：
@@ -11,7 +12,8 @@
  *   f:N        再读 N 个扇区后拔卡
  *   c          下一次写 Flash 悄悄写错一位
  *   e u U      ESP32 悄悄写错一位；拔掉 ESP32；插拔 1 号口上的设备（见 esp32_model.c）
- *   t:文字     等到屏幕上出现这段文字（不能含空格）
+ *   t:文字     等到屏幕上出现这段文字（空格写成 _）
+ *   m:N        监控板的模型：0 正常 1 溢出 2 多根线 3 时钟未稳定 4 有帧不对 5 单字符不对 6 多出一帧 7 编号丢过 8 发送路径跟不上
  *   i          等到不再读卡、读 USB（图像显示完）
  *   w:N        等电脑传完 N 个文件（成功或失败都算）
  *
@@ -198,6 +200,132 @@ void hal_log(const char *fmt, ...)
 	va_end(ap);
 }
 
+/* ---------------------------------------------------------------- 监控板 */
+
+/* 文字是 "ni hao" 一直重复，每 6 个字节算一个字符串。FW_RING=N：环形内存 N 字节（默认 8 MB）；FW_SLOW=1：来得慢 */
+static int      mon_case;
+static uint8_t  mon_ctrl = 1;
+static uint32_t mon_reg[43], mon_pins = 3 << 8, mon_limit, mon_taken, mon_got, mon_state;
+static bool     mon_active, mon_done, mon_stop;
+static uint64_t mon_sum[4]; /* 内存和三条路径累计的字节数 */
+static uint8_t  mon_ring[8 << 20];
+
+uint32_t hal_ring_size(void) { return getenv("FW_RING") ? atoi(getenv("FW_RING")) : sizeof(mon_ring); }
+
+const uint8_t *hal_ring(uint32_t pos)
+{
+	if (pos > mon_got)
+		printf("ERROR 读了还没写进内存的内容\n"), exit(1);
+	return mon_ring + pos % hal_ring_size();
+}
+
+/* 监控板又写了一些：不能追上系统还没取走的 */
+static void ring_step(void)
+{
+	uint32_t end = mon_limit - mon_limit % 6, n = getenv("FW_SLOW") ? 996 : 60000, room = hal_ring_size() - 64 - (mon_got - mon_taken);
+
+	if (mon_taken > mon_got)
+		printf("ERROR 取走的比写进的多\n"), exit(1);
+	if (!mon_active)
+		return;
+	if (mon_stop)
+		end = (mon_got + 5) / 6 * 6;
+	n = n > end - mon_got ? end - mon_got : n;
+	n = n > room ? room & ~3u : n;
+	for (uint32_t i = mon_got; i < mon_got + n; i++)
+		mon_ring[i % hal_ring_size()] = "ni hao"[i % 6];
+	mon_got += n;
+	mon_sum[0] += n;
+	if (mon_got == end)
+		mon_active = false, mon_done = true;
+}
+
+void hal_mon_snap(void)
+{
+	static const struct { uint32_t bad, first, got_lo, got_hi, should; } wrong[] = {
+		{3, 1u << 31 | 590 << 16 | 41, 0x6E6F687A, 0x66, 26 << 25 | 8 << 20 | 15 << 15 | 14 << 10 | 7 << 5}, /* zhong */
+		{1, 1u << 31 | 10 << 16 | 9, 'A', 0, 10},
+		{1, 3u << 30 | 1, 0, 0, 0},
+	};
+	bool run = mon_ctrl & 1, pins = mon_pins & 1, slow = mon_case == 8;
+
+	memset(mon_reg, 0, sizeof(mon_reg));
+	mon_reg[0]  = 0x4D4F4E31;
+	mon_reg[1]  = (mon_case != 3) | run << 1 | (mon_case == 1 || mon_case == 2) << 2 | (mon_case == 2) << 3 |
+	             (mon_case == 7) << 4 | (mon_ctrl >> 1 & 3) << 8 | (mon_ctrl >> 3 & 3) << 12 | (run ? 960 : 0) << 16;
+	mon_reg[2]  = 200000;
+	mon_reg[3]  = run ? 960 : 0; /* 高位在 4，验证 64 位拼接 */
+	mon_reg[4]  = mon_reg[6] = 2;
+	mon_reg[7]  = run ? 2019865 : 0;
+	mon_reg[9]  = 5;
+	mon_reg[10] = 0x6E6F687A;
+	mon_reg[11] = 'g';
+	if (mon_case >= 4 && mon_case <= 6) {
+		mon_reg[8]  = wrong[mon_case - 4].bad;
+		mon_reg[12] = wrong[mon_case - 4].first;
+		mon_reg[13] = wrong[mon_case - 4].got_lo;
+		mon_reg[14] = wrong[mon_case - 4].got_hi;
+		mon_reg[15] = wrong[mon_case - 4].should;
+	}
+	mon_reg[18] = run ? 5492688 : 0;
+	mon_reg[19] = run ? 2019865 : 0;
+	mon_reg[20] = run ? 0 : 50000000;
+	mon_reg[22] = slow ? 20000000 : 0;
+	mon_reg[23] = run ? 49000000 - mon_reg[22] : 0;
+	mon_reg[25] = pins && run ? 43941504 : 0;
+	mon_reg[26] = 0x80000000; /* 6 GB 多，验证 48 位拼接 */
+	mon_reg[27] = 1;
+}
+
+uint32_t hal_mon_read(int reg)
+{
+	if (reg == 24)
+		return (mon_pins & 1) * 3 | (mon_pins >> 4 & 7) << 8 | (mon_pins >> 8 & 7) << 12 | 20 << 16;
+	if (reg == 28 || reg == 29)
+		ring_step();
+	if (reg == 28)
+		return mon_active | mon_done << 1;
+	if (reg == 29)
+		return mon_got;
+	if (reg >= 31 && reg <= 32)
+		return mon_sum[0] >> 32 * (reg - 31);
+	if (reg == 33 || reg == 36 || reg == 39)
+		return 500000;
+	if (reg >= 33 && reg < 42)
+		return mon_sum[1 + (reg - 33) / 3] >> 32 * ((reg - 33) % 3 - 1);
+	return reg == 42 ? mon_state : mon_reg[reg];
+}
+
+void hal_mon_write(int reg, uint32_t v)
+{
+	switch (reg) {
+	case 0:
+		mon_ctrl = v & 0x7F;
+		if (v & 0x80)
+			mon_case = 0;
+		printf("MON %02x\n", v);
+		break;
+	case 1:
+		mon_pins = v;
+		printf("PINS %03x\n", v);
+		break;
+	case 2: mon_limit = v; break;
+	case 3: mon_taken = v; break;
+	case 4:
+		if (v & 1 && !mon_active)
+			mon_active = true, mon_done = mon_stop = false, mon_got = 0;
+		if (v & 2)
+			mon_stop = true;
+		break;
+	case 5: mon_sum[1 + (v >> 30)] += v & 0x3FFFFFFF; break;
+	case 6:
+		if (v != mon_state)
+			printf("PATHS %02x\n", v);
+		mon_state = v;
+		break;
+	}
+}
+
 /* ---------------------------------------------------------------- 脚本 */
 
 static void finish(void)
@@ -250,6 +378,9 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 	if (script && !strncmp(script, "t:", 2)) {
 		char text[64] = "";
 		sscanf(script + 2, "%63s", text);
+		for (char *p = text; *p; p++)
+			if (*p == '_')
+				*p = ' ';
 		if (!strstr(screen, text)) {
 			static int count;
 			if (++count > 300000) {
@@ -277,6 +408,7 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 	case 'e': esp_model_corrupt(); break;
 	case 'u': esp_model_unplug(); break;
 	case 'U': esp_model_plug_other(); break;
+	case 'm': mon_case = atoi(t + 2); quiet = 0; break; /* 后面跟 i，等界面刷新 */
 	}
 	return enc;
 }
@@ -401,6 +533,30 @@ int main(int argc, char **argv)
 		copy_files();
 		must(f_mount(NULL, "", 0), "umount");
 		fclose(sd);
+		return 0;
+	}
+	if (!strcmp(argv[1], "--cat") || !strcmp(argv[1], "--ls")) {
+		static FATFS   fs;
+		static BYTE    buf[1 << 16];
+		static FILINFO info;
+		FIL            file;
+		DIR            dir;
+		UINT           n;
+
+		sd = fopen(argv[2], "rb");
+		fseeko(sd, 0, SEEK_END);
+		sd_count  = ftello(sd) / 512;
+		FfDiskOps = &mk_ops;
+		must(f_mount(&fs, "", 1), "mount");
+		if (argv[1][2] == 'l') {
+			must(f_opendir(&dir, argv[3]), argv[3]);
+			while (f_readdir(&dir, &info) == FR_OK && info.fname[0])
+				printf("%s\n", info.fname);
+			return 0;
+		}
+		must(f_open(&file, argv[3], FA_READ), argv[3]);
+		while (f_read(&file, buf, sizeof(buf), &n) == FR_OK && n)
+			fwrite(buf, 1, n, stdout);
 		return 0;
 	}
 	sd = fopen(argv[1], "r+b");

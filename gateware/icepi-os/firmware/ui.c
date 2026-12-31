@@ -12,10 +12,23 @@
 #define ROWS     8
 #define EC11_STEP 4 /* 每格的 A/B 边沿数 */
 
+static int base, last_keys; /* 旋钮和按键上次的位置 */
+
+bool ui_back(void)
+{
+	int keys, pressed;
+
+	base    = hal_encoder(); /* 这时转旋钮不算操作 */
+	keys    = hal_keys();
+	pressed = keys & ~last_keys;
+
+	last_keys = keys;
+	return pressed & KEY_K0;
+}
+
 int ui_event(void)
 {
 	static bool ready;
-	static int  base, last_keys;
 	int         pos = hal_encoder(), keys = hal_keys();
 	int         pressed = keys & ~last_keys, ev = EV_NONE;
 

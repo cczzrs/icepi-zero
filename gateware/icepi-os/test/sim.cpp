@@ -1,5 +1,6 @@
 // 整机仿真的外部模型：ST7789、SPI 模式 SDHC 卡、W25Q128、EC11。
-// 用法：Vsim <SD 镜像> <Flash 镜像> <脚本>，脚本格式同 hal_host.c 的 n p o b i s:名字
+// 用法：Vsim <SD 镜像> <Flash 镜像> <脚本>，脚本格式同 hal_host.c 的 n p o b i s:名字；
+// 前面加 ! 用于监控板那页：数字一直在变，只等一次重画结束；按键按久一点，免得正好在重画时错过
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,6 +64,7 @@ struct SdCard : Spi {
 	uint32_t            sectors;
 	bool                idle = true, app = false, multi = false;
 	int                 acmd41 = 0, writes = 0;
+	uint64_t            last = 0, gap = ~0ull; // 上次写扇区的时刻，连着写两个扇区的最短间隔
 	uint32_t            lba = 0;
 	vector<uint8_t>     cmd, wdata;
 	int                 wstate = 0; // 1 等令牌 2 收数据
@@ -154,7 +156,8 @@ struct SdCard : Spi {
 				if (lba >= sectors) fail("SD", "写越界");
 				fseeko(f, (off_t)lba * 512, SEEK_SET);
 				fwrite(wdata.data(), 1, 512, f);
-				writes++;
+				if (writes++ && cycle - last < gap) gap = cycle - last;
+				last = cycle;
 				wstate = 0;
 				q.push_back(0xE5);
 				for (int i = 0; i < 20; i++) q.push_back(0);
@@ -321,6 +324,13 @@ int main(int argc, char **argv)
 	top.encoder_a = top.encoder_b = top.encoder_push = top.encoder_k0 = 1;
 	top.spisdcard_miso = top.spiflash_miso = 1;
 
+	FILE *pins = fopen("pins.bin", "wb"); // 引脚 8、12 上收到的字节：时钟下降沿取数据
+	int   pin_c = 0, pin_d = 0, pin_n = 0, pin_byte = 0;
+	auto  pin_fall = [&](int d) {
+		pin_byte = (pin_byte << 1 | d) & 0xFF;
+		if (++pin_n % 8 == 0) fputc(pin_byte, pins);
+	};
+
 	std::deque<std::pair<uint64_t, int>> ev; // 时刻，动作：0-3 翻转引脚
 	for (;; cycle++) {
 		top.sys_rst = cycle < 10;
@@ -328,6 +338,10 @@ int main(int argc, char **argv)
 		top.eval();
 		top.sys_clk = 1;
 		top.eval();
+
+		if (pin_c && !top.romout_c0) pin_fall(pin_d);        // 上一拍后半是高，这一拍变低
+		if (top.romout_c0 && !top.romout_c1) pin_fall(top.romout_d); // 一拍里前半高、后半低
+		pin_c = top.romout_c1, pin_d = top.romout_d;
 
 		lcd.step(top.lcd_res, top.lcd_cs, top.lcd_scl, top.lcd_sda, top.lcd_dc);
 		top.spisdcard_miso = sd.step(top.spisdcard_cs_n, top.spisdcard_clk, top.spisdcard_mosi);
@@ -346,22 +360,24 @@ int main(int argc, char **argv)
 			}
 			ev.pop_front();
 		}
-		if (lcd.on && ev.empty() && !reboot && cycle > next && cycle > activity + QUIET) {
+		if (lcd.on && ev.empty() && !reboot && cycle > next && cycle > activity + (pos < script.size() && script[pos] == '!' ? 300000 : QUIET)) {
 			if (pressed_at)
 				printf("LATENCY %llu\n", (unsigned long long)(lcd.last_pixel > pressed_at ? lcd.last_pixel - pressed_at : 0));
 			pressed_at = 0;
 			if (pos >= script.size()) break;
 			size_t e   = script.find(' ', pos);
 			string t   = script.substr(pos, e == string::npos ? e : e - pos);
+			bool live = t[0] == '!';
+			if (live) t = t.substr(1);
 			pos        = e == string::npos ? script.size() : e + 1;
 			switch (t[0]) {
 			case 'n': for (int i = 0; i < 4; i++) ev.push_back({cycle + 1000 * i, i & 1}); break;
 			case 'p': for (int i = 0; i < 4; i++) ev.push_back({cycle + 1000 * i, !(i & 1)}); break;
 			case 'o': case 'b':
 				ev.push_back({cycle, t[0] == 'o' ? 2 : 3});
-				ev.push_back({cycle + 20000, t[0] == 'o' ? 2 : 3});
+				ev.push_back({cycle + (live ? 10000000 : 20000), t[0] == 'o' ? 2 : 3});
 				break;
-			case 'i': next = cycle + 25000000; break; // 解码图像时没有总线活动
+			case 'i': next = cycle + (live ? 8000000 : 25000000); break; // 解码图像时没有总线活动
 			case 's': lcd.save(t.substr(2)); break;
 			}
 			if (t[0] != 's' && t[0] != 'i') {
@@ -375,6 +391,8 @@ int main(int argc, char **argv)
 	fwrite(flash.mem.data(), 1, flash.mem.size(), f);
 	fclose(f);
 	fclose(sd.f);
+	fclose(pins);
+	printf("SDWRITE one sector every %llu cycles\n", (unsigned long long)sd.gap);
 	printf("LEDS %02x\nSTAT cycles=%llu sd_writes=%d flash_programs=%d flash_erases=%d errors=%d\nEND\n",
 	       top.user_led, (unsigned long long)cycle, sd.writes, flash.programs, flash.erases, errors);
 	return errors != 0;

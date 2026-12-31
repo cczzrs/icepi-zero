@@ -25,7 +25,10 @@ SCRIPTS = {
     "files":    test_fw.SD + "s:root n o o s:text b n o n n o n o s:deleted",
     "hardware": "n n o s:hw b p o o n o s:sdram",
     "image":    test_fw.SD + "o n o o i i s:image b s:back",
-    "run":      "p o n o n o s:end",
+    "run":      "n n n o n o n o s:end",
+    "monitor":  "p o !s:mon0 " + "!n "*13 + "!i !i !i !s:mon1 " + "!p "*13 + "!i !i !i !o s:stop !b s:back",
+    # 打开引脚输出，再边录边存到 TF 卡，中途停下
+    "record":   "p o " + "!n "*5 + "!i !i !o !o !i !i !b " + "!n !i !i !o o n n n o " + "!i "*6 + "!b s:saved",
 }
 
 
@@ -108,6 +111,32 @@ class TestSim(unittest.TestCase):
 
     def test_hardware(self):
         self.check("hardware")
+
+    def test_monitor(self):
+        """固件经监控板读到真实运行的 rom-250：在运行、自检全对；停下后已发和已收相同。数字每次不同，只比固定的行。"""
+        self.check("monitor")
+        # 电脑端的监控板是模型，"正常"时这几行的文字和真实的一样
+        host = "p o s:mon0 " + "n "*13 + "s:mon1 " + "p "*13 + "o s:stop b s:back"
+        head = len(b"P6 320 240 255\n")
+        row  = lambda data, i: data[head + (24 + 24*i)*960:head + (24 + 24*i + 23)*960]
+        for shot, rows in (("mon0", (0, 1, 2, 3)), ("mon1", (7,)), ("stop", (0, 1, 2, 3))):
+            for i in rows:
+                self.assertEqual(row(ppm("monitor", shot), i), row(host_ppm(host, shot), i), (shot, i))
+        self.assertEqual(ppm("monitor", "back"), host_ppm(host, "back"))
+
+    def test_record(self):
+        """真实的 rom-250 → 监控板 → 内存 → 固件 → TF 卡，和同时从引脚发出的，都是那 595 个入口的文字首尾相接。"""
+        self.check("record")
+        names = [chr(i) for i in range(1, 128)] + re.findall(r"30'h\w+; // (\w+)", test_fw.read(os.path.join(test_fw.ROOT, "rom250", "rommon_ref.v")).decode())
+        once  = "".join(names).encode()
+        self.assertEqual(len(once), 1618)
+        r = subprocess.run([test_fw.EXE, "--cat", os.path.join(RUN, "record", "sd.img"), "/rom250/rom250-0001.txt"], capture_output=True, check=True)
+        for what, got in (("TF 卡", r.stdout), ("引脚", test_fw.read(os.path.join(RUN, "record", "pins.bin")))):
+            with self.subTest(what):
+                self.assertGreater(len(got), 20000)
+                at = (once*2).find(got[:100])
+                self.assertGreaterEqual(at, 0)
+                self.assertEqual(got, (once*(len(got)//1618 + 2))[at:at + len(got)])
 
     def test_run(self):
         out = self.check("run")

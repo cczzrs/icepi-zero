@@ -9,9 +9,12 @@ import os
 import random
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 import unittest
 import zlib
 
@@ -80,7 +83,7 @@ def esp_merged(size, seed, text=b""):
     return bytes(d)
 
 
-AGENT = esp_merged(300000, 1, b"icepi-agent 4 1.0.0\0")
+AGENT = esp_merged(300000, 1, b"icepi-agent 5 1.0.0\0")
 ESP_FILES = {
     "esp32/a-agent.bin": AGENT,
     "esp32/b-app.bin": esp_app(100001, 2),
@@ -119,14 +122,19 @@ def build():
     objs = []
     for src, extra in [("main.c", ["-Dmain=firmware_main"]), ("gfx.c", ["-Dgfx_text=gfx_text_real", "-Dgfx_flush=gfx_flush_real", "-Dgfx_small=gfx_small_real"]),
                        ("ui.c", []), ("fs.c", []), ("clock.c", []), ("image.c", []), ("png.c", []), ("jpeg.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []),
-                       ("app_hardware.c", []), ("app_programs.c", []), ("app_system.c", []), ("sha256.c", []),
+                       ("app_hardware.c", []), ("app_programs.c", []), ("app_monitor.c", []), ("app_record.c", []), ("store.c", []), ("app_system.c", []), ("sha256.c", []),
                        ("app_esp32.c", []), ("esp32.c", []), ("usbhost.c", []), ("font.S", []),
                        (os.path.join(OUT, "ff.c"), []), (os.path.join(OUT, "ffunicode.c"), []),
                        (os.path.join(HERE, "hal_host.c"), []), (os.path.join(HERE, "esp32_model.c"), []), (os.path.join(HERE, "disk_model.c"), [])]:
         obj = os.path.join(OUT, os.path.basename(src) + ".o")
         subprocess.run(cc + extra + ["-c", src, "-o", obj], cwd=FW, check=True)
         objs.append(obj)
-    subprocess.run(cc + objs + ["-o", EXE], check=True)
+    for src in ("test/serve_glue.cpp", "esp32/src/serve.cpp"):
+        obj = os.path.join(OUT, os.path.basename(src) + ".o")
+        subprocess.run(["c++", "-std=c++17", "-g", "-O1", "-Wall", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-I", os.path.join(HERE, "arduino"), "-c", os.path.join(ROOT, src), "-o", obj], check=True)
+        objs.append(obj)
+    subprocess.run(["c++", *cc[1:6], *objs, "-o", EXE], check=True)
 
 
 def make_image(files, image, mkfs="--mkfs"):
@@ -270,7 +278,7 @@ class TestFirmware(FirmwareCase):
         # 再次开机：设置还在，旋钮反向生效（n 变成上一项）
         s = self.run_fw("n o s:p b p p o s:set")
         self.assertTrue(self.out.startswith("MODE 1 1\nBACKLIGHT 90"))
-        self.assertIn("自定义程序", s["p"].split("|")[1])
+        self.assertIn("监控板", s["p"].split("|")[1])
 
     def test_settings_default(self):
         self.run_fw("o n o o b")
@@ -358,7 +366,7 @@ class TestFirmware(FirmwareCase):
         """源码里的界面文字都有译文，译文里没有多余的条目。"""
         import json
         keys, used = set(json.loads(read(os.path.join(ROOT, "tools", "strings.json")))), set()
-        for f in ("main", "ui", "fs", "app_settings", "app_files", "app_hardware", "app_programs", "app_esp32", "app_system"):
+        for f in ("main", "ui", "fs", "app_settings", "app_files", "app_hardware", "app_programs", "app_esp32", "app_system", "app_monitor", "app_record", "store"):
             src = re.sub(r"/\*.*?\*/", "", read(os.path.join(FW, f + ".c")).decode(), flags=re.S)
             for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', src):
                 if re.search(r"[^\x00-\x7f]", lit):
@@ -420,6 +428,44 @@ class TestFirmware(FirmwareCase):
         s = self.run_fw("x n n o o s:nosd")
         self.assertIn("无卡或不可读", s["nosd"])
 
+    def test_monitor(self):
+        """监控板：各行的内容，停、换档、重新开始都发到监控板。"""
+        s = self.run_fw("p o s:run o s:stop o n o s:rev n o s:one n o s:again b s:menu")
+        rows = dict(zip(*[iter(s["run"].split("|")[3:])]*2))
+        self.assertEqual(rows, {"状态": "运行中", "调用方式": "正序", "每帧后暂停": "0 秒", "重新开始": "", "速度": ">", "发送路径": ">",
+                                "录制": ">", "内部频率": "200.000 MHz"})
+        self.assertIn("|状态|已停止|", s["stop"])
+        self.assertIn("|状态|运行中|调用方式|倒序|", s["rev"])
+        self.assertIn("|每帧后暂停|1 秒|", s["one"])
+        self.assertEqual(re.findall(r"^MON (\w+)", self.out, re.M), ["00", "01", "03", "0b", "8b"])
+        self.assertIn("监控板", s["menu"])
+        end = "n "*13
+        s = self.run_fw("p o " + end + "s:good m:4 t:帧不对 n s:bad m:5 t:0x0A s:char m:6 t:0x00 s:none m:7 t:不可信 s:lost")
+        self.assertIn('|已发请求|8589935552|已收帧|8589934592|每秒帧数|2019865|缓冲区|960 / 1024|最近内容|"zhong"|自检|全部正确|', s["good"] + "|")
+        self.assertTrue(s["bad"].endswith('|自检|3 帧不对|第一次不对|"zhong" -> "zhonf"'), s["bad"])
+        self.assertTrue(s["char"].endswith('|第一次不对|0x0A -> "A"'), s["char"])
+        self.assertTrue(s["none"].endswith('|第一次不对|- -> 0x00'), s["none"])
+        self.assertIn("|自检|不可信", s["lost"])
+        s = self.run_fw("p o m:1 t:溢出 s:over o s:restart m:2 t:多根线 s:multi m:3 t:时钟 s:clock")
+        for shot, text in (("over", "缓冲区溢出"), ("restart", "运行中"), ("multi", "多根线同时触发"), ("clock", "时钟未稳定")):
+            self.assertIn(f"|状态|{text}|", s[shot])
+        self.assertEqual(re.findall(r"^MON (\w+)", self.out, re.M), ["81"])  # 报错后按“状态”就是重新开始
+
+    def test_monitor_languages(self):
+        for i in range(1, 14):
+            with self.subTest(i):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                self.run_fw("o o " + "n "*i + "o b")
+                s = self.run_fw("p s:mon0 o s:mon1 m:1 i s:mon2 m:2 i s:mon3 m:3 i s:mon4 m:0 i o s:mon5 n o s:mon6 o s:mon7 o n o o o s:mon8 "
+                                "m:4 i " + "n "*14 + "s:mon9 m:7 i s:mona")
+                self.assertEqual(re.findall(r"^CLIP.*", self.out, re.M), [])
+                self.assertEqual(len({s[f"mon{k}"] for k in "12345"}), 5)  # 五种状态各不相同
+                self.assertIn("->", s["mon9"])
+                for n in s:
+                    self.assertFalse(re.search("[\u4e00-\u9fff]", s[n]) and i > 2, "还有中文")
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"{i}_{n}.ppm"))
+
     def test_position_kept(self):
         """按下之后、从下一级返回之后，选中行仍在屏上原来的位置。"""
         # 硬件页滚到底，再往回两行：选中行在屏幕中间
@@ -448,7 +494,7 @@ class TestFirmware(FirmwareCase):
         self.assertIn("|速度|1.5 Mb/s", s["page"])
 
     def test_run(self):
-        s = self.run_fw("p o s:list n o s:ask n o s:after")
+        s = self.run_fw("n n n o s:list n o s:ask n o s:after")
         self.assertNotIn("忽略", s["list"])
         self.assertIn("写入后重启进入", s["ask"])
         self.assertIn("REBOOT", self.out)
@@ -464,25 +510,25 @@ class TestFirmware(FirmwareCase):
         self.assertIn("REBOOT", self.out)
 
     def test_run_cancel(self):
-        self.run_fw("p o n o o s:x")
+        self.run_fw("n n n o n o o s:x")
         self.assertNotIn("REBOOT", self.out)
         self.assertEqual(set(self.flash_data(APP, 0x200000)), {0xFF})
 
     def test_run_rejected(self):
         for down, msg in ((1, "芯片型号不符"), (2, "文件不完整"), (3, "不是 ECP5 比特流"), (4, "超过 2 MB")):
-            s = self.run_fw("p o n " + "n " * down + "o s:reject" + str(down))
+            s = self.run_fw("n n n o n " + "n " * down + "o s:reject" + str(down))
             self.assertIn(msg, s["reject" + str(down)])
             self.assertNotIn("REBOOT", self.out)
             self.assertEqual(set(self.flash_data(APP, 0x200000)), {0xFF})
 
     def test_run_card_pulled(self):
         for sectors in (100, 700):  # 写入时、校验时拔卡
-            s = self.run_fw(f"p o n o n f:{sectors} o s:pulled")
+            s = self.run_fw(f"n n n o n o n f:{sectors} o s:pulled")
             self.assertIn("没有重启", s["pulled"])
             self.assertNotIn("REBOOT", self.out)
 
     def test_run_corrupt(self):
-        s = self.run_fw("p o n o n c o s:corrupt")
+        s = self.run_fw("n n n o n o n c o s:corrupt")
         self.assertIn("校验不一致", s["corrupt"])
         self.assertNotIn("REBOOT", self.out)
 
@@ -676,7 +722,7 @@ class TestFiles(FirmwareCase):
         self.assertEqual(self.rows(s["flash"]), {"系统比特流": "2 MB -", "系统固件": "2 MB -", "程序区": "2 MB -",
                                                  "系统设置": "64 KB -"})
         self.assertIn("路径：Icepi Zero/Flash/系统比特流|大小：2097152 字节|更新：-|只读：是", s["info"])
-        self.assertEqual(self.rows(s["sdram"]), {"系统固件": "2 MB -", "屏幕画面": "150 KB -", "空闲": "29 MB -"})
+        self.assertEqual(self.rows(s["sdram"]), {"系统固件": "2 MB -", "屏幕画面": "150 KB -", "录制用的内存": "8 MB -", "空闲": "21 MB -"})
         self.assertIn("ICEPi OS", s["menu"])
 
     def test_network(self):
@@ -775,7 +821,7 @@ class TestFiles(FirmwareCase):
         png, _ = make_png(640, 400, seed=2)
         make_image({"a.PNG": png, "b.png": b"hello"}, self.img)
         s = self.run_fw(SD + "o s:act b n o o i s:bad b p o f:200 o i s:pulled")
-        self.assertEqual(list(self.rows(s["act"])), ["查看图像", "属性", "删除"])
+        self.assertEqual(list(self.rows(s["act"])), ["查看图像", "属性", "删除", "复制到 USB 盘"])
         self.assertIn("格式不支持", s["bad"])
         self.assertIn("请检查 SD 卡", s["pulled"])
 
@@ -844,7 +890,7 @@ class TestFiles(FirmwareCase):
         s = self.run_net("n n o n n o n n n n n n o s:x b b b p o o n n o o s:esp32")
         self.assertIn("|backup-1.bin|1 MB 26-12-29", s["esp32"])
         shutil.copy(os.path.join(OUT, "base.img"), self.img)
-        self.run_net("p o n o n o s:x")
+        self.run_net("n n n o n o n o s:x")
         s = self.run_net("n o o o s:flash")
         self.assertEqual(self.rows(s["flash"]), {"系统比特流": "2 MB -", "系统固件": "2 MB -", "程序区": "2 MB 26-12-29",
                                                  "系统设置": "64 KB 26-12-29"})
@@ -874,7 +920,7 @@ class TestFiles(FirmwareCase):
 
 
 class TestDisk(FirmwareCase):
-    """1 号口上的 USB 盘：exFAT、GPT 分区表，只能看；以及 exFAT 的 SD 卡。"""
+    """1 号口上的 USB 盘：exFAT、GPT 分区表；以及 exFAT 的 SD 卡。写的部分见 TestRecord。"""
     ENTER = "n o n o "  # 主菜单 → 文件管理 → USB 盘
     WAIT  = "s:x "*250
 
@@ -903,8 +949,8 @@ class TestDisk(FirmwareCase):
         self.assertIn("|149", s["text"])
         self.assertIn("|a.png|", s["dir2"])
         self.assertEqual(s["up"], s["root"])
-        self.assertEqual(list(self.rows(s["bit"])), ["查看文本", "属性"])  # 不能运行、烧录和删除
-        self.assertEqual(list(self.rows(s["bin"])), ["查看文本", "属性"])
+        self.assertEqual(list(self.rows(s["bit"])), ["查看文本", "属性", "删除", "复制到 TF 卡"])  # 不能运行和烧录
+        self.assertEqual(list(self.rows(s["bin"])), ["查看文本", "属性", "删除", "复制到 TF 卡"])
         self.assertIn("路径：USB Test SSD/run.bit", s["info"])
         self.assertIn("|0123456789|", s["big"])
         s = self.run_disk(self.ENTER + "n o o s:deep o o i s:png b s:back", **env)
@@ -969,7 +1015,7 @@ class TestDisk(FirmwareCase):
         """exFAT 的 SD 卡：看、删除、运行比特流。"""
         shutil.copy(self.disk, self.img)
         s = self.run_fw(SD + "n n n n o s:act n n o n o s:deleted o s:bit o n o b s:x")
-        self.assertEqual(list(self.rows(s["act"])), ["查看文本", "属性", "删除"])
+        self.assertEqual(list(self.rows(s["act"])), ["查看文本", "属性", "删除", "复制到 USB 盘"])
         self.assertEqual(list(self.rows(s["deleted"])), ["many", "照片", "esp.bin", "run.bit"])
         self.assertIn("REBOOT", self.out)
         self.assertEqual(self.flash_data(APP + 256, 1000), (b"\xff" + GOOD[GOOD.index(b"\xff\xff\xbd\xb3"):])[1:1001])
@@ -994,9 +1040,290 @@ class TestDisk(FirmwareCase):
                     os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"disk{i}_{n}.ppm"))
 
 
+class TestRecord(FirmwareCase):
+    """监控板的速度、发送路径、录制三页，存 TF 卡和 USB 盘，两者互相复制，Wi-Fi 输出。监控板的模型在 hal_host.c。"""
+    ENTER = "p o " + "n "*6 + "o "  # 主菜单 → 监控板 → 录制：录到、最多、读回校验、开始、内存里的内容
+    WIFI  = "p o " + "n "*5 + "o n n n n o "  # → 发送路径 → Wi-Fi：连接方式、热点密码、最多、开始（光标在这里）
+    KEEP  = {"我的视频/a.mp4": random.Random(3).randbytes(3000000), "说明.txt": b"keep me\n"}
+
+    @classmethod
+    def setUpClass(cls):
+        for mkfs, name in (("--mkfs-exfat", "keep_exfat.img"), ("--mkfs", "keep_fat.img")):
+            make_image(cls.KEEP, os.path.join(OUT, name), mkfs)
+
+    def setUp(self):
+        super().setUp()
+        self.disk = os.path.join(OUT, "wdisk.img")
+        shutil.copy(os.path.join(OUT, "keep_exfat.img"), self.disk)
+
+    @staticmethod
+    def text(limit):
+        n = limit - limit % 6
+        return (b"ni hao" * (n//6 + 1))[:n]
+
+    @staticmethod
+    def cat(image, path):
+        r = subprocess.run([EXE, "--cat", image, path], capture_output=True, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+        return r.stdout if r.returncode == 0 else None
+
+    @staticmethod
+    def ls(image, path):
+        r = subprocess.run([EXE, "--ls", image, path], capture_output=True)
+        return r.stdout.decode().split("\n")[:-1] if r.returncode == 0 else []
+
+    def check_kept(self):
+        """盘上原来的文件一个字节都没变，也没有留下 .part。"""
+        for name, data in self.KEEP.items():
+            self.assertEqual(self.cat(self.disk, "/" + name), data, name)
+        self.assertFalse([n for n in self.ls(self.disk, "/") + self.ls(self.disk, "/rom250") if n.endswith(".part")])
+
+    def test_speed_and_paths(self):
+        s = self.run_fw("p o n n n n o s:speed n n n n n n o s:max o o o s:max2 n o s:min b n o o s:on b p o i s:speed2 m:8 i s:slow b p p p p o n n n n o s:stop")
+        rows = dict(zip(*[iter(s["speed"].split("|")[3:])]*2))
+        self.assertEqual(rows, {"内部写入": "2019865/s  5.49 MB/s", "内部等待": "98.99%", "等待原因": "缓冲区快满", "缓冲区出口": "5.49 MB/s",
+                                "引脚时钟": "关", "引脚平均频率": "0.00 kHz", "引脚最高频率": "50 MHz", "引脚最低频率": "6.25 MHz"})
+        self.assertIn("|引脚最高频率|25 MHz|引脚最低频率|6.25 MHz", s["max"])
+        self.assertIn("|引脚最高频率|50 MHz|", s["max2"])                # 不会比最低还慢，转一圈回到最快
+        self.assertIn("|引脚最低频率|3.13 MHz", s["min"])
+        self.assertEqual(re.findall(r"^PINS (\w+)", self.out, re.M), ["310", "320", "330", "300", "400", "401"])
+        self.assertIn("|引脚时钟|50 MHz|引脚平均频率|43.94 MHz|", s["speed2"])
+        self.assertIn("|等待原因|发送路径跟不上|", s["slow"])
+        rows = dict(zip(*[iter(s["on"].split("|")[3:])]*2))
+        self.assertEqual(rows, {"引脚 8、12": "5.49 MB/s  6.44 GB", "SDRAM": "关  0 B", "TF Card": "关  0 B", "USB 盘": "关  0 B", "Wi-Fi": "关  0 B"})
+        self.assertIn("|等待原因|已停止|", s["stop"])
+
+    def test_memory(self):
+        """录进内存，看一眼，再存到 TF 卡和 USB 盘。"""
+        s = self.run_fw(self.ENTER + "s:page n n n o t:7.99 s:kept n o s:menu o s:view b n o t:已保存 s:sd b n o t:已保存 s:usb b b b p o s:paths",
+                        FW_DISK=self.disk)
+        self.assertIn("|录到|SDRAM|最多|8 MB|读回校验|-|开始录制||内存里的内容|-", s["page"])
+        self.assertIn("|内存里的内容|7.99 MB", s["kept"])
+        self.assertIn("ni haoni hao", s["view"])
+        want = self.text(8000000)
+        self.assertIn(f"已保存并校验：|/rom250/rom250-0001.txt|{len(want)} 字节", s["sd"])
+        self.assertEqual(self.cat(self.img, "/rom250/rom250-0001.txt"), want)
+        self.assertEqual(self.cat(self.disk, "/rom250/rom250-0001.txt"), want)
+        self.assertIn("|SDRAM|关  7.99 MB|TF Card|关  7.99 MB|USB 盘|关  7.99 MB|", s["paths"])
+        self.check_kept()
+
+    def test_live(self):
+        """边录边存，环形内存很小，要转很多圈；每次都是新文件。"""
+        for target, image in (("o ", self.img), ("o o ", self.disk)):
+            for no in (1, 2):
+                with self.subTest(target=target, no=no):
+                    s = self.run_fw(self.ENTER + target + "n o o o " + "n n o t:已保存 s:done", FW_DISK=self.disk, FW_RING="131072")
+                    want = self.text(1000000)
+                    self.assertIn(f"rom250-000{no}.txt|{len(want)} 字节", s["done"])
+                    self.assertIn("已保存并校验", s["done"])
+                    self.assertEqual(self.cat(image, f"/rom250/rom250-000{no}.txt"), want)
+        self.assertEqual(self.ls(self.disk, "/rom250"), ["rom250-0001.txt", "rom250-0002.txt"])
+        self.check_kept()
+
+    def test_big(self):
+        """100 MB 存到 USB 盘，比环形内存大得多；放不下的先说清楚，不动盘。"""
+        s = self.run_fw(self.ENTER + "o o n o n n o t:已保存 s:done", FW_DISK=self.disk)
+        self.assertEqual(self.cat(self.disk, "/rom250/rom250-0001.txt"), self.text(100000000))
+        self.check_kept()
+        before = read(self.disk)
+        s = self.run_fw(self.ENTER + "o o n o o n n o s:no", FW_DISK=self.disk)
+        self.assertRegex(s["no"].replace("|", ""), "空间不够：要 544 MB，只剩 2[0-9] MB")
+        self.assertEqual(read(self.disk), before)
+        s = self.run_fw(self.ENTER + "o n o n n o s:no")
+        self.assertIn("空间不够：要 100 MB", s["no"])
+
+    def test_stop(self):
+        """中途按 K0：已录的照样存下；校验中途按 K0：留下文件，说明没有校验；关掉校验。"""
+        s = self.run_fw(self.ENTER + "o n n n o " + "s:x "*40 + "b t:已保存 s:done", FW_SLOW="1")
+        got = self.cat(self.img, "/rom250/rom250-0001.txt")
+        self.assertTrue(1000 < len(got) < 7000000)
+        self.assertEqual(got, self.text(len(got)))
+        self.assertIn(f"{len(got)} 字节", s["done"])
+        self.assertIn("K0：停下并保存", s["x"])
+        s = self.run_fw(self.ENTER + "o n n n o t:读回 b t:没有校验 s:done")
+        self.assertEqual(self.cat(self.img, "/rom250/rom250-0002.txt"), self.text(8000000))
+        s = self.run_fw(self.ENTER + "o n n o n o t:已保存 s:done")
+        self.assertIn("已保存，没有校验", s["done"])
+        s = self.run_fw(self.ENTER + "n n n o " + "s:x "*20 + "b t:MB s:done", FW_SLOW="1")  # 录进内存也能提前停
+        self.assertRegex(s["done"], r"内存里的内容\|[0-9.]+ [KM]B")
+        s = self.run_fw(self.ENTER + "n n n o t:7.99 n o n o b t:查看 s:back")      # 存内存里的内容时按 K0 是取消
+        self.assertEqual(self.ls(self.img, "/rom250"), ["rom250-0001.txt", "rom250-0002.txt", "rom250-0003.txt"])
+
+    def test_failures(self):
+        """写保护、写到一半写不进去、拔卡：说明原因，不留下 .part，原来的文件不变。"""
+        start = self.ENTER + "o o n n n o "
+        for env, why in (({"FW_DISK_RO": "1"}, "写 USB 盘失败"), ({"FW_DISK_FAIL": "3000"}, "写 USB 盘失败")):
+            with self.subTest(env):
+                shutil.copy(os.path.join(OUT, "keep_exfat.img"), self.disk)
+                s = self.run_fw(start + "t:失败 s:why b s:page", FW_DISK=self.disk, **env)
+                self.assertIn(why, s["why"].replace("|", ""))
+                self.assertIn("开始录制", s["page"])
+                for name, data in self.KEEP.items():
+                    self.assertEqual(self.cat(self.disk, "/" + name), data)
+        s = self.run_fw(start + "s:why")                                              # 没有接盘
+        self.assertIn("请检查 USB 盘", s["why"])
+        s = self.run_fw(self.ENTER + "o n n n o " + "s:x "*30 + "x t:失败 s:why b s:page", FW_SLOW="1")
+        self.assertIn("写 SD 卡失败", s["why"])
+
+    def test_usb_retries(self):
+        """USB 偶尔丢包，写的内容仍然正确；没有缓存的盘不认识同步命令，也能用；FAT32 的盘。"""
+        for env in ({"FW_DISK_ERRORS": "50"}, {"FW_DISK_ERRORS": "7"}, {"FW_DISK_NOSYNC": "1"}, {"fat": "1"}):
+            with self.subTest(env):
+                shutil.copy(os.path.join(OUT, "keep_fat.img" if env.pop("fat", 0) else "keep_exfat.img"), self.disk)
+                s = self.run_fw(self.ENTER + "o o n o o o n n o t:已保存 s:done", FW_DISK=self.disk, **env)
+                self.assertIn("已保存并校验", s["done"])
+                self.assertEqual(self.cat(self.disk, "/rom250/rom250-0001.txt"), self.text(1000000))
+                self.check_kept()
+
+    def test_copy_delete(self):
+        """TF 卡和 USB 盘互相复制，同名的不覆盖；删除 USB 盘上的文件要确认。"""
+        make_image({"b.bin": random.Random(4).randbytes(700000), "说明.txt": b"from card"}, self.img)
+        env = {"FW_DISK": self.disk}
+        s = self.run_fw(SD + "o n n n n o t:已复制 s:ok b n o n n n o t:同名 s:same", **env)
+        self.assertIn("USB 盘的根目录", s["ok"].replace("|", ""))
+        self.assertEqual(self.cat(self.disk, "/b.bin"), self.cat(self.img, "/b.bin"))
+        self.assertIn("没有覆盖", s["same"].replace("|", ""))
+        self.check_kept()
+        s = self.run_fw("n o n o o o n n n o t:已复制 s:ok", **env)               # USB 盘 → 我的视频/a.mp4 → 复制到 TF 卡
+        self.assertIn("TF 卡的根目录", s["ok"].replace("|", ""))
+        self.assertEqual(self.cat(self.img, "/a.mp4"), self.KEEP["我的视频/a.mp4"])
+        self.check_kept()
+        s = self.run_fw("n o n o n o n n o s:ask o s:kept", **env)                  # 默认是取消
+        self.assertIn("删除后不能恢复", s["ask"])
+        self.assertIn("|b.bin|", s["kept"])
+        s = self.run_fw("n o n o n o n n o n o s:gone", **env)
+        self.assertNotIn("|b.bin|", s["gone"])
+        self.assertIsNone(self.cat(self.disk, "/b.bin"))
+        self.check_kept()
+
+    # ---- Wi-Fi
+
+    def browser(self, port, path, out, limit=0, wait=30, rival=False):
+        """一个浏览器：连上本机的网页（ESP32 上的真实代码），收完或收 limit 字节后关掉。rival：收到内容后，另一个也来收。"""
+        end = time.time() + wait
+        while time.time() < end:
+            try:
+                c = socket.create_connection(("127.0.0.1", port), 1)
+                break
+            except OSError:
+                time.sleep(0.01)
+        else:
+            return
+        with c:
+            c.settimeout(wait)
+            c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            data = b""
+            while not limit or len(data) < limit:
+                try:
+                    k = c.recv(65536)
+                except OSError:
+                    break
+                if not k:
+                    break
+                data += k
+                if rival and len(data) > 5000:
+                    rival = False
+                    self.browser(port, path, out)
+        out.insert(0, data)
+
+    def run_wifi(self, script, *visits, **env):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        esp = os.path.join(OUT, "esp.img")
+        write(esp, AGENT.ljust(ESP_SIZE, b"\xff"))
+        got = []
+        def go():
+            for v in visits:
+                out = []
+                self.browser(port, *v[:1], out, *v[1:])
+                got.extend(out or [None])
+        t = threading.Thread(target=go)
+        t.start()
+        s = self.run_fw(script, FW_ESP=esp, FW_HTTP=str(port), **env)
+        t.join()
+        return s, got
+
+    def test_wifi_router(self):
+        """经路由器：先看说明页和错的地址，再下载 1 MB；收完可以接着再收。"""
+        s, got = self.run_wifi(self.WIFI + "s:page p o o o n o n o t:等待 s:wait t:上次送出 s:sent b s:back b s:paths",
+                               ("/",), ("/nothing",), ("/rom250.txt",), FW_RING="65536")
+        self.assertIn("|连接方式|经路由器|热点密码|未设置|最多|8 MB|开始|", s["page"])
+        self.assertIn("|http://192.168.1.23/|等待浏览器连接…", s["wait"])
+        head, body = got[2].split(b"\r\n\r\n", 1)
+        self.assertIn(b"200 OK", head)
+        self.assertIn(b"attachment; filename=rom250.txt", head)
+        self.assertEqual(body, self.text(1000000))
+        self.assertIn("href=/rom250.txt".encode(), got[0])
+        self.assertIn(b"404", got[1])
+        self.assertIn("|上次送出 999 KB", s["sent"])
+        self.assertIn("|Wi-Fi|关  999 KB", s["paths"])
+        self.assertEqual(re.findall(r"^PATHS (\w+)", self.out, re.M), ["20", "10", "20", "00"])
+
+    def test_wifi_hotspot(self):
+        """热点：没有密码不开；密码太短要重输；浏览器中途关掉后还能再收；用内存里的内容。"""
+        eight = "o "*8 + "p p s:typed o o "                                          # aaaaaaaa，再往回两格是“完成”
+        s, got = self.run_wifi(self.ENTER + "n n n o t:7.99 n o n n n o s:page p p p o n n n o o p o t:至少 s:short b " +
+                               "o "*7 + "p o t:等待 s:wait t:上次送出 s:sent t:上次送出_7.99 s:sent2 b s:back",
+                               ("/view", 300000), ("/view",))
+        self.assertIn("|最多|7.99 MB|", s["page"])
+        self.assertIn("至少要 8 个字符", s["short"])
+        self.assertIn("|http://192.168.4.1/|Wi-Fi  ICEPi-rom250|aaaaaaaa|", s["wait"])
+        self.assertIn("WIFI ap ICEPi-rom250 aaaaaaaa", self.out)
+        self.assertIn("WIFI ap off", self.out)
+        self.assertIn(b"text/plain", got[0][:200])
+        self.assertTrue(got[0].split(b"\r\n\r\n", 1)[1].startswith(b"ni haoni hao"))
+        self.assertEqual(got[1].split(b"\r\n\r\n", 1)[1], self.text(8000000))
+
+    def test_wifi_busy(self):
+        """第二个设备要收时说明正忙；按 K0 停止，浏览器收到的仍是完整的开头。"""
+        s, got = self.run_wifi(self.WIFI + "o n o t:正在发送 " + "s:x "*3000 + "b s:back", ("/view", 0, 30, True), FW_SLOW="1")
+        self.assertIn(b"503", got[1][:20])
+        body = got[0].split(b"\r\n\r\n", 1)[1]
+        self.assertGreater(len(body), 10000)
+        self.assertEqual(body, (b"ni hao" * (len(body)//6 + 1))[:len(body)])
+        self.assertIn("|开始|", s["back"])
+
+    def test_wifi_old_agent(self):
+        esp = os.path.join(OUT, "esp.img")
+        write(esp, esp_merged(300000, 1, b"icepi-agent 4 1.3.1\0").ljust(ESP_SIZE, b"\xff"))
+        s = self.run_fw(self.WIFI + "p p p o n o " + "o "*8 + "p o n n o s:old", FW_ESP=esp)
+        self.assertIn("配套程序太旧，不能输出", s["old"].replace("|", ""))
+        s = self.run_fw(self.WIFI + "o s:none")
+        self.assertIn("没有检测到 ESP32-S3", s["none"])
+
+    def test_all_languages(self):
+        for i in range(1, 14):
+            with self.subTest(i):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                shutil.copy(os.path.join(OUT, "base.img"), self.img)
+                shutil.copy(os.path.join(OUT, "keep_exfat.img"), self.disk)
+                self.run_fw("o o " + "n "*i + "o b")
+                clip = lambda: self.assertEqual(re.findall(r"^(?:CLIP|ERROR).*", self.out, re.M), [])
+                s = self.run_fw("p o n n n n o s:r0 b n o o s:r1 b p o s:r2 m:8 i s:r3 b p p o p p p o n n o o s:r4", )
+                clip()
+                s.update(self.run_fw(self.ENTER + "s:r5 n n n o t:7.99 s:r6 n o s:r7 n o t:0001 s:r8 b n o t:0001 s:r9 b n o s:ra b b p p o p o n o n n o s:rb",
+                                     FW_DISK=self.disk))
+                clip()
+                s.update(self.run_fw(self.ENTER + "o n n n o " + "s:rc "*60 + "b " + "s:rd "*300, FW_SLOW="1"))
+                clip()
+                s.update(self.run_fw(self.ENTER + "o o n n n o " + "s:re "*400, FW_DISK=self.disk, FW_DISK_RO="1"))
+                clip()
+                shutil.copy(os.path.join(OUT, "keep_exfat.img"), self.disk)
+                s.update(self.run_fw("n o n o n o s:rf n n n o s:rg b o n n n o s:rh", FW_DISK=self.disk))
+                clip()
+                t, _ = self.run_wifi(self.WIFI + "o " + "s:ri "*30 + "b s:rj p p o p o s:rk o p o s:rl b " + "o "*7 + "p o n n o " + "s:rm "*20 + "b s:rn")
+                s.update(t)
+                clip()
+                for n in s:
+                    if i > 2:
+                        self.assertFalse(re.search("[\u4e00-\u9fff]", re.sub("我的视频|说明|家里", "", s[n])), (n, s[n]))
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"rec{i}_{n}.ppm"))
+
+
 class TestOTA(FirmwareCase):
     """系统镜像：从（模拟的）GitHub 下载，更新 Icepi Zero 和 ESP32-S3。"""
-    ENTER = "p o o "
+    ENTER = "n n n o o "
     JOIN  = "o n o "  # 没连 Wi-Fi：扫描后选不要密码的 Guest 1
 
     def setUp(self):

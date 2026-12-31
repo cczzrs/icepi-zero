@@ -28,6 +28,7 @@ enum { EV_NONE, EV_NEXT, EV_PREV, EV_OK, EV_BACK };
 
 int ui_event(void); /* 不等待 */
 int ui_wait(void);  /* 等到有操作 */
+bool ui_back(void); /* 刚按下 K0？长时间写文件时用它：不收电脑传来的文件，免得同时动 SD 卡 */
 
 void ui_line(int y, bool split); /* 横贯屏幕的分隔线；split：中间与竖线相交，分成两段 */
 void ui_frame(const char *title, const char *hint); /* 清屏，画居中的标题、底栏和分隔线 */

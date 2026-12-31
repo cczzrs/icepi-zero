@@ -127,7 +127,7 @@ uint32_t hal_ram_used(void)
 
 void *hal_spare(uint32_t *size)
 {
-	*size = MAIN_RAM_SIZE - hal_ram_used() - 0x20000; /* 栈在 SDRAM 末尾，留 128 KB */
+	*size = ROM_RING_BASE - MAIN_RAM_BASE - hal_ram_used(); /* 环形内存在后面，再后面是栈 */
 	return (void *)(MAIN_RAM_BASE + hal_ram_used());
 }
 
@@ -194,6 +194,37 @@ void hal_log(const char *fmt, ...)
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	hal_uart_write(buf, strlen(buf));
+}
+
+/* ---------------------------------------------------------------- 监控板 */
+
+void hal_mon_snap(void)
+{
+	rom250_snap_write(1);
+}
+
+uint32_t hal_mon_read(int reg)
+{
+	rom250_addr_write(reg);
+	(void)rom250_addr_read(); /* 等两拍，数据才跟上 */
+	return rom250_data_read();
+}
+
+void hal_mon_write(int reg, uint32_t value)
+{
+	rom250_addr_write(reg);
+	rom250_wdata_write(value);
+}
+
+uint32_t hal_ring_size(void)
+{
+	return ROM_RING_SIZE;
+}
+
+const uint8_t *hal_ring(uint32_t pos)
+{
+	flush_cpu_dcache(); /* 内容是监控板写的，处理器的缓存不知道 */
+	return (const uint8_t *)ROM_RING_BASE + pos % ROM_RING_SIZE;
 }
 
 /* ---------------------------------------------------------------- USB 主机 */

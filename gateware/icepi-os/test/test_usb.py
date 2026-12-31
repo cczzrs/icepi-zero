@@ -83,7 +83,7 @@ class TestUSB(unittest.TestCase):
 
     def test_put(self):
         bit, txt = os.urandom(99361), "中文内容\n".encode()*3
-        self.start("w:3 p o s:list b " + test_fw.SD.replace("n", "n n", 1) + "s:root o s:bit")
+        self.start("w:3 n n n o s:list b " + test_fw.SD.replace("n", "n n n", 1) + "s:root o s:bit")
         code, out = self.tool(self.file("新程序.bit", bit), self.file("笔记.txt", txt), self.file("空.txt", b""))
         self.assertEqual(code, 0, out)
         s = self.finish()
@@ -119,7 +119,7 @@ class TestUSB(unittest.TestCase):
 
     def test_from_app(self):
         """停在"自定义程序"列表里也能收，收完退回主菜单。"""
-        self.start("p o s:before w:1 s:after o s:list")
+        self.start("n n n o s:before w:1 s:after o s:list")
         self.assertEqual(self.tool(self.file("x.bit", b"12345"))[0], 0)
         s = self.finish()
         self.assertNotIn("x.bit", s["before"])
@@ -161,7 +161,7 @@ class TestUSB(unittest.TestCase):
     def test_damaged_command(self):
         """命令行残缺：路径少一个字符。不能写到错的文件名，应重发后成功。"""
         self.expect = os.urandom(3000)
-        self.start("w:1 p o s:list")
+        self.start("w:1 n n n o s:list")
         self.assertEqual(self.raw(lambda i, d: d.replace(b"old.bit", b"od.bit") if i == 1 else d), "DONE")
         self.assertNotIn("od.bit", self.finish()["list"])
         self.assertTrue(self.card("/bit/old.bit"))
@@ -169,7 +169,7 @@ class TestUSB(unittest.TestCase):
     def test_always_corrupt(self):
         """一直出错：报错，原文件不变，没有残留。"""
         self.expect = os.urandom(9000)
-        self.start("w:1 p o s:list")
+        self.start("w:1 n n n o s:list")
         with self.assertRaises(put.Error):
             self.raw(lambda i, d: d if i == 1 else b"\0" + d[1:])
         self.assertNotIn(".part", self.finish()["list"])
@@ -178,7 +178,7 @@ class TestUSB(unittest.TestCase):
 
     def test_host_killed(self):
         """电脑端中途退出：板子超时后回到菜单，原文件不变。"""
-        self.start("w:1 s:menu p o s:list")
+        self.start("w:1 s:menu n n n o s:list")
         s = serial.serial_for_url(self.url, timeout=0.1)
         args = b"50000 00000000 1 /bit/old.bit"
         s.write(b"\nICEPI-PUT %08x %s\n" % (zlib.crc32(args), args))

@@ -28,7 +28,7 @@ bool fs_try_mount(void); /* 重新初始化卡并挂载，不提示 */
 /* 同上；失败时显示原因，由用户选择重试或返回 false */
 bool fs_mount(void);
 
-/* USB 盘上的路径以它开头；只读 */
+/* USB 盘上的路径以它开头 */
 #define USB_ROOT "1:"
 /* 重新打开 USB 盘并挂载。没有盘返回 -1；盘读不了，或没有认识的分区返回 0；成功返回 1。
  * name、sectors 见 usb_disk_open */

@@ -31,7 +31,7 @@
 static FIL     file;
 static uint8_t buf[FRAME + 4];
 
-static uint32_t crc32(uint32_t crc, const uint8_t *p, uint32_t n)
+uint32_t crc32(uint32_t crc, const uint8_t *p, uint32_t n)
 {
 	static uint32_t table[256];
 
@@ -90,11 +90,11 @@ static bool file_crc(const char *path, uint32_t *size, uint32_t *crc)
 }
 
 /* 建好路径中的各级目录 */
-static bool make_dirs(char *path)
+bool make_dirs(char *path)
 {
 	static FILINFO info;
 
-	for (char *p = strchr(path + 1, '/'); p; p = strchr(p + 1, '/')) {
+	for (char *p = strchr(path + (path[1] == ':' ? 3 : 1), '/'); p; p = strchr(p + 1, '/')) { /* 跳过 USB 盘的 1:/ */
 		FRESULT r;
 		*p = 0;
 		r  = f_mkdir(path);

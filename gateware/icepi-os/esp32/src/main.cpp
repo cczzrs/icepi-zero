@@ -1,7 +1,7 @@
 /* ESP32-S3 配套程序：经自带的 USB 串口接受 ICEPi OS 的命令，控制 Wi-Fi 和引脚。
  *
  * 命令一行一条，以 @ 开头；应答也以 @ 开头，最后一行是 @ok 或 @err <原因>。文字用十六进制传，避免空格和中文出错。
- *   @id                      @id icepi-agent 4 <发布版本>
+ *   @id                      @id icepi-agent 5 <发布版本>
  *   @wifi                    @wifi <已连接 0/1> <IP> <信号 dBm> <名称>
  *   @scan                    每个网络一行：@ap <信号 dBm> <要密码 0/1> <名称>
  *   @join <名称> <密码>      开始连接，立即返回；名称和密码存在 ESP32 里，上电自动重连
@@ -17,6 +17,12 @@
  *                            @entry <目录 0/1> <只读 0/1> <字节数> <修改时间> <名称>
  *   @read <IP> <路径> <最多几字节>   读共享里的文件，应答格式同 @get，也能中途停下
  *   @parts                   ESP32-S3 自己的 Flash 分区，格式同上
+ *   @serve sta               在已连上的 Wi-Fi 里开网页，@serve <IP>。同一网络里的设备都能打开
+ *   @serve ap <名称> <密码>  自己开热点（WPA2）再开网页，应答同上；原来连着的 Wi-Fi 不断
+ *   @client                  @client <0/1>：有没有浏览器在等着收
+ *   @feed <字节数>           后面的这些字节（最多 4096）发给浏览器；交给网络后答 @ok，浏览器关了答 @err
+ *   @done                    发完了，结束这一次；网页留着，可以再收
+ *   @unserve                 关掉网页和热点
  * 不以 @ 开头的一行原样回显。
  */
 #include <Arduino.h>
@@ -27,6 +33,7 @@
 #include <hal/usb_serial_jtag_ll.h>
 #include <mdns.h>
 
+#include "serve.h"
 #include "smb.h"
 
 /* 不包含 esp_crt_bundle.h：会找到 WiFiClientSecure 里同名的另一个文件 */
@@ -296,6 +303,10 @@ static bool read_shared(const String &ip, const String &path, uint32_t limit)
 	return !error;
 }
 
+/* 正在从 USB 收、要发给浏览器的一批，见 @feed */
+static uint8_t feed[4096];
+static int     feed_size, feed_left;
+
 static int echo_left; /* 还要原样送回的字节数 */
 
 static bool run(const String &line)
@@ -303,7 +314,7 @@ static bool run(const String &line)
 	String cmd = word(line, 0);
 
 	if (cmd == "id") {
-		usb.println("@id icepi-agent 4 " OS_VERSION);
+		usb.println("@id icepi-agent 5 " OS_VERSION);
 	} else if (cmd == "wifi") {
 		bool on = WiFi.status() == WL_CONNECTED;
 		usb.printf("@wifi %d %s %d %s\n", on, WiFi.localIP().toString().c_str(), on ? WiFi.RSSI() : 0,
@@ -343,6 +354,26 @@ static bool run(const String &line)
 		return read_shared(word(line, 1), unhex(word(line, 2)), word(line, 3).toInt());
 	} else if (cmd == "parts") {
 		parts();
+	} else if (cmd == "serve") {
+		String      ip;
+		const char *error = serve_start(word(line, 1), unhex(word(line, 2)), unhex(word(line, 3)), ip);
+		reason            = error ? error : "";
+		if (error)
+			return false;
+		usb.printf("@serve %s\n", ip.c_str());
+	} else if (cmd == "client") {
+		usb.printf("@client %d\n", serve_client());
+	} else if (cmd == "feed") {
+		feed_size = word(line, 1).toInt();
+		if (feed_size < 1 || feed_size > (int)sizeof(feed)) {
+			reason = "size";
+			return false;
+		}
+		feed_left = feed_size;
+	} else if (cmd == "done") {
+		serve_done();
+	} else if (cmd == "unserve") {
+		serve_stop();
 	} else if (cmd == "echo") {
 		echo_left = word(line, 1).toInt();
 	} else {
@@ -367,7 +398,8 @@ void loop()
 	int           n = usb.read(buf), i = 0;
 
 	if (!n)
-		delay(echo_left ? 0 : 1);
+		delay(echo_left || feed_left ? 0 : 1);
+	serve_poll();
 	if (now())
 		updated();
 	while (i < n) {
@@ -378,6 +410,16 @@ void loop()
 			echo_left -= k;
 			if (!echo_left)
 				usb.println("@ok");
+			continue;
+		}
+		if (feed_left) {
+			int k = min(feed_left, n - i);
+			memcpy(feed + feed_size - feed_left, buf + i, k);
+			i += k;
+			feed_left -= k;
+			if (!feed_left) {
+				usb.println(serve_send(feed, feed_size) ? "@ok" : "@err closed");
+			}
 			continue;
 		}
 		char c = buf[i++];
@@ -391,7 +433,7 @@ void loop()
 		if (line[0] == '@') {
 			reason  = "";
 			bool ok = run(line.substring(1));
-			if (!echo_left)
+			if (!echo_left && !feed_left)
 				usb.println(ok ? String("@ok") : "@err " + reason);
 		} else if (line.length()) {
 			usb.println(line);

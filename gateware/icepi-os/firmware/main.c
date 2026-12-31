@@ -17,6 +17,7 @@ static const struct app {
 	{"文件管理",   ICON_FILES, app_files},
 	{"硬件资源",   ICON_HARDWARE, app_hardware},
 	{"自定义程序", ICON_PROGRAMS, app_programs},
+	{"监控板",     ICON_MONITOR, app_monitor},
 };
 
 #define N_APPS ((int)(sizeof(apps) / sizeof(apps[0])))

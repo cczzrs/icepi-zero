@@ -7,7 +7,7 @@ PY := $(LITEX)/venv/bin/python3
 PORT ?= $(firstword $(wildcard /dev/cu.usbserial-* /dev/ttyUSB*))
 BIT  := build/gateware/icepi_zero.bit
 FBI  := build/firmware/firmware.fbi
-SOC  := soc.py lcd.py encoder.py usbhost.py
+SOC  := soc.py lcd.py encoder.py usbhost.py rom250.py $(wildcard rom250/*.v)
 
 all: build
 
@@ -57,9 +57,10 @@ export OS_VERSION := $(shell cat VERSION)
 release: build agent
 	$(PY) tools/mkrelease.py $(OS_VERSION) $(BIT) $(FBI) build/icepi-agent.bin build/release
 
-# 模块仿真、固件在电脑端运行、USB 传文件、整机仿真；共约 2.5 分钟
+# 模块仿真、固件在电脑端运行、USB 传文件、整机仿真；共约 5 分钟
 test: build
 	$(PY) test/test_hw.py
+	$(PY) test/test_rommon.py
 	$(PY) test/test_fw.py
 	$(PY) test/test_usb.py
 	$(PY) test/test_smb.py

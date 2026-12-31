@@ -238,7 +238,7 @@ bool usb_lines(bool dtr, bool rts)
 	return control(0x21, 0x22, dtr | rts << 1, 0, NULL, 0) == 0;
 }
 
-/* ---------------------------------------------------------------- USB 盘：Bulk-Only 传输，里面是 SCSI 命令。只读 */
+/* ---------------------------------------------------------------- USB 盘：Bulk-Only 传输，里面是 SCSI 命令 */
 
 static struct {
 	int      in, out;               /* 端点 */
@@ -267,10 +267,23 @@ static bool bulk_read(uint8_t *buf, uint32_t len)
 	return true;
 }
 
-/* 发一条命令，收 len 字节。传输出错或命令失败都返回 false */
-static bool scsi(const uint8_t *cdb, int cdb_len, uint8_t *buf, uint32_t len)
+static bool bulk_write(const uint8_t *buf, uint32_t len)
 {
-	uint8_t cbw[31] = {'U', 'S', 'B', 'C', [12] = 0x80, [14] = cdb_len}, csw[13];
+	while (len) {
+		int k = len < 64 ? len : 64;
+		if (!send(OUT, bulk.out, bulk.out_toggle, buf, k, 5000)) /* 盘忙时会让主机等 */
+			return false;
+		bulk.out_toggle = !bulk.out_toggle;
+		buf += k;
+		len -= k;
+	}
+	return true;
+}
+
+/* 发一条命令，再收 len 字节放进 in，或者把 out 的 len 字节发出去。传输出错或命令失败都返回 false */
+static bool transfer(const uint8_t *cdb, int cdb_len, uint8_t *in, const uint8_t *out, uint32_t len)
+{
+	uint8_t cbw[31] = {'U', 'S', 'B', 'C', [12] = out ? 0 : 0x80, [14] = cdb_len}, csw[13];
 
 	bulk.tag++;
 	memcpy(cbw + 4, &bulk.tag, 4);
@@ -279,8 +292,13 @@ static bool scsi(const uint8_t *cdb, int cdb_len, uint8_t *buf, uint32_t len)
 	if (!send(OUT, bulk.out, bulk.out_toggle, cbw, 31, 5000))
 		return false;
 	bulk.out_toggle = !bulk.out_toggle;
-	return bulk_read(buf, len) && bulk_read(csw, 13) && !memcmp(csw, "USBS", 4) && !memcmp(csw + 4, cbw + 4, 4) &&
-	       !csw[12];
+	return (out ? bulk_write(out, len) : bulk_read(in, len)) && bulk_read(csw, 13) && !memcmp(csw, "USBS", 4) &&
+	       !memcmp(csw + 4, cbw + 4, 4) && !csw[12];
+}
+
+static bool scsi(const uint8_t *cdb, int cdb_len, uint8_t *buf, uint32_t len)
+{
+	return transfer(cdb, cdb_len, buf, NULL, len);
 }
 
 /* 复位 port 口上的设备；是 USB 盘就启用它 */
@@ -344,24 +362,47 @@ bool usb_disk_open(char *name, int size, uint32_t *sectors)
 	return false;
 }
 
-static bool disk_read(uint8_t *buf, uint32_t sector, uint32_t count)
+/* in 和 out 只有一个不为 NULL */
+static bool disk_rw(uint8_t *in, const uint8_t *out, uint32_t sector, uint32_t count)
 {
-	return scsi((uint8_t[10]){0x28, 0, sector >> 24, sector >> 16, sector >> 8, sector, 0, count >> 8, count}, 10, buf,
-	            count * 512);
+	return transfer((uint8_t[10]){out ? 0x2A : 0x28, 0, sector >> 24, sector >> 16, sector >> 8, sector, 0, count >> 8, count},
+	                10, in, out, count * 512);
 }
 
-bool usb_disk_read(uint8_t *buf, uint32_t sector, uint32_t count)
+static bool disk_retry(uint8_t *in, const uint8_t *out, uint32_t sector, uint32_t count)
 {
 	uint8_t d[18];
 	int     which = disk;
 
 	if (which < 0)
 		return false;
-	if (disk_read(buf, sector, count))
+	if (disk_rw(in, out, sector, count))
 		return true;
-	port = which; /* 出错时复位，再试一次 */
-	if (!disk_start(d) || !disk_ready() || !disk_read(buf, sector, count))
+	port = which; /* 出错时复位，再试一次；同样的扇区写两遍，结果一样 */
+	if (!disk_start(d) || !disk_ready() || !disk_rw(in, out, sector, count))
 		return false;
 	disk = which;
 	return true;
+}
+
+bool usb_disk_read(uint8_t *buf, uint32_t sector, uint32_t count)
+{
+	return disk_retry(buf, NULL, sector, count);
+}
+
+bool usb_disk_write(const uint8_t *buf, uint32_t sector, uint32_t count)
+{
+	return disk_retry(NULL, buf, sector, count);
+}
+
+bool usb_disk_sync(void)
+{
+	uint8_t sense[18];
+
+	if (disk < 0)
+		return false;
+	if (scsi((uint8_t[10]){0x35}, 10, NULL, 0))
+		return true;
+	/* 没有缓存的盘不认识这条命令（5 = 不支持），内容已经存下了 */
+	return scsi((uint8_t[6]){0x03, 0, 0, 0, 18}, 6, sense, 18) && (sense[2] & 15) == 5;
 }

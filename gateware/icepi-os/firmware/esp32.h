@@ -19,6 +19,7 @@ void rom_finish(void); /* 复位，运行新程序 */
 
 /* ---- 配套程序：一行一条命令，见 esp32/src/main.cpp */
 #define AGENT_FILES 4 /* 从这一版起能对时、列文件和读文件 */
+#define AGENT_SERVE 5 /* 从这一版起能开网页，把文字发给浏览器 */
 int  agent_version(uint32_t timeout_ms); /* 没有应答返回 0。顺便对时 */
 extern char agent_release[16]; /* 它是哪个发布版的，由 agent_version 更新；1 版没有，为空 */
 bool agent_send(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
