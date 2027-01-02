@@ -7,6 +7,7 @@
  *
  * 脚本是空格分隔的操作：
  *   n p o b    旋钮下一格、上一格、按下、K0
+ *   h          长按旋钮
  *   s:名字     输出屏幕文字；同时把屏幕存成 名字.ppm
  *   x X        拔卡、插卡
  *   f:N        再读 N 个扇区后拔卡
@@ -51,7 +52,22 @@ static char    *flash_path, *script;
 static bool     corrupt;
 static int      quiet; /* 上次读卡或读 USB 之后，查了几次旋钮 */
 static int      enc, keys;
+static bool     holding, released;
 static uint32_t ms;
+uint32_t model_ms(void) { return ms; } /* 看时间，但不让它前进 */
+
+/* MD5 电路 */
+#include "esp32.h"
+static struct md5 md5_unit;
+void hal_md5_start(const uint32_t s[4], const void *p, uint32_t blocks)
+{
+	if ((uintptr_t)p & 3)
+		printf("ERROR MD5 的地址没对齐\n"), exit(1);
+	md5_init(&md5_unit);
+	memcpy(md5_unit.s, s, 16);
+	md5_add(&md5_unit, p, blocks * 64);
+}
+void hal_md5_wait(uint32_t s[4]) { memcpy(s, md5_unit.s, 16); }
 static char     screen[65536];
 static bool     changing; /* 上次读旋钮之后屏幕变过（动画还在走） */
 static bool     idle; /* 画完并发送后才推进脚本 */
@@ -222,9 +238,9 @@ const uint8_t *hal_ring(uint32_t pos)
 /* 监控板又写了一些：不能追上系统还没取走的 */
 static void ring_step(void)
 {
-	uint32_t end = mon_limit - mon_limit % 6, n = getenv("FW_SLOW") ? 996 : 60000, room = hal_ring_size() - 64 - (mon_got - mon_taken);
+	uint32_t end = mon_limit - mon_limit % 6, n = getenv("FW_SLOW") ? 996 : 60000, room = hal_ring_size() - (mon_stop ? 0 : 64) - (mon_got - mon_taken); /* 停下时，留的 64 字节用来写完最后一个字符串 */
 
-	if (mon_taken > mon_got)
+	if (mon_got - mon_taken > hal_ring_size()) /* 两者之差最多是环形内存的大小，见 app_record.c 的 unused */
 		printf("ERROR 取走的比写进的多\n"), exit(1);
 	if (!mon_active)
 		return;
@@ -348,7 +364,14 @@ uint32_t hal_ms(void)
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
-int      hal_keys(void) { return keys; }
+
+int hal_keys(void) /* 短按只读到一次按下 */
+{
+	int k = keys;
+	if (k && !holding)
+		keys = 0, released = true;
+	return k;
+}
 
 int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 {
@@ -365,8 +388,9 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 		started = true;
 		return enc;
 	}
-	if (keys) {
-		keys = 0;
+	if (keys || released) {
+		keys    = 0;
+		holding = released = false;
 		return enc;
 	}
 	if (script && script[0] == 'w') {
@@ -399,6 +423,7 @@ int hal_encoder(void) /* ui_event 每次先读旋钮，在这里推进脚本 */
 	case 'n': enc += 4; break;
 	case 'p': enc -= 4; break;
 	case 'o': keys = KEY_PUSH; break;
+	case 'h': keys = KEY_PUSH, holding = true; break;
 	case 'b': keys = KEY_K0; break;
 	case 's': snapshot(t + 2); break;
 	case 'x': card = false; break;

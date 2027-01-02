@@ -5,7 +5,9 @@
 
 #include "apps.h"
 #include "clock.h"
+#include "drive.h"
 #include "esp32.h"
+#include "file.h"
 #include "fs.h"
 #include "hal.h"
 #include "image.h"
@@ -34,8 +36,7 @@ static void size_text(char *out, uint64_t size)
 		snprintf(out, UI_RIGHT, "%u %cB", (unsigned)size, unit[u]);
 }
 
-/* 太长的名称省略中间：同一批文件往往只有末尾的编号不同 */
-static void shorten(char *s, int width)
+void shorten(char *s, int width)
 {
 	int         w    = gfx_text_width(s), head = 0;
 	const char *tail = s, *p = s, *end = s;
@@ -85,82 +86,9 @@ static void view_info(const char *place, const struct entry *e)
 	ui_text(T("属性"), text);
 }
 
-/* ---------------------------------------------------------------- 读文件：SD 卡、USB 盘上的，或者网络主机上的 */
+/* ---------------------------------------------------------------- 查看 */
 
-/* 文件由 ip 和 path 指出：ip 为 NULL 时是 SD 卡，path 以 USB_ROOT 开头则是 USB 盘；否则是网络主机，path 里先是共享名 */
-#define ON_USB(path) (*(path) != '/')
-
-static struct {
-	bool     net;
-	uint32_t left; /* 还没读出的字节数 */
-	FIL      file;
-	uint8_t  buf[32768];
-} src;
-
-#define NET_ERROR(line) (!strcmp(line, "err denied") ? T("打不开：要用户名和密码。\n现在只能打开不用密码的共享。") \
-                                                     : T("打不开。请检查网络和共享设置。"))
-
-static const char *read_error(const char *ip, const char *path)
-{
-	return ip             ? T("打不开。请检查网络和共享设置。")
-	       : ON_USB(path) ? T("读取失败。请检查 USB 盘。")
-	                      : T("读取失败。请检查 SD 卡。");
-}
-
-/* 只读前 limit 字节。成功返回 NULL，否则返回原因 */
-static const char *src_open(const char *ip, const char *path, uint32_t limit)
-{
-	static char hex[2 * PATH_MAX_LEN];
-	char        line[256];
-	bool        ok;
-
-	src.net = ip;
-	src.left = 0;
-	if (!ip) {
-		if (f_open(&src.file, path, FA_READ) != FR_OK)
-			return read_error(ip, path);
-		src.left = f_size(&src.file) < limit ? f_size(&src.file) : limit;
-		return NULL;
-	}
-	line[0] = 0;
-	to_hex(path + 1, hex);
-	if (!agent_send("read %s %s %u", ip, hex, (unsigned)limit) || !agent_line(line, sizeof(line), 15000, &ok) ||
-	    sscanf(line, "size %u", (unsigned *)&src.left) != 1)
-		return NET_ERROR(line);
-	return NULL;
-}
-
-/* 读下一段，让 *data 指向它，返回字节数。读完或出错返回 0，出错时 src.left 不为 0 */
-static int src_read(const uint8_t **data)
-{
-	UINT n = 0, want = src.net ? 1024 : sizeof(src.buf); /* 网络慢，每次少读些，图像出得快 */
-
-	*data = src.buf;
-	if (want > src.left)
-		want = src.left;
-	if (!src.net) {
-		if (f_read(&src.file, src.buf, want, &n) != FR_OK)
-			n = 0;
-	} else {
-		for (uint32_t t0 = hal_ms(); n < want && hal_ms() - t0 < 10000;)
-			for (int c; n < want && (c = agent_byte()) >= 0;)
-				src.buf[n++] = c;
-		if (n < want)
-			n = 0;
-	}
-	src.left -= n;
-	return n;
-}
-
-static void src_close(void)
-{
-	if (!src.net)
-		f_close(&src.file);
-	else if (src.left || !agent_do(1000))
-		agent_abort();
-}
-
-static void view_text(const char *ip, const char *path, const struct entry *e)
+static void view_text(const char *path, const struct entry *e)
 {
 	static char text[TEXT_MAX + 256];
 	const char    *error;
@@ -168,14 +96,14 @@ static void view_text(const char *ip, const char *path, const struct entry *e)
 	int            n = 0, k;
 
 	ui_message(e->name, T("正在读取…"));
-	if (!(error = src_open(ip, path, TEXT_MAX))) {
-		while ((k = src_read(&data))) {
+	if (!(error = file_open(path, 0, TEXT_MAX))) {
+		while ((k = file_read(&data))) {
 			memcpy(text + n, data, k);
 			n += k;
 		}
-		if (src.left)
-			error = read_error(ip, path);
-		src_close();
+		if (file_left())
+			error = read_error(path);
+		file_close();
 	}
 	strcpy(text + n, e->size > TEXT_MAX ? T("\n（文件过长，只显示前 64 KB）") : "");
 	ui_text(e->name, error              ? error
@@ -185,19 +113,19 @@ static void view_text(const char *ip, const char *path, const struct entry *e)
 }
 
 /* 整屏显示，按任意键返回 */
-static void view_image(const char *ip, const char *path, const struct entry *e)
+static void view_image(const char *path, const struct entry *e)
 {
 	const char       *error;
 	enum image_result r = IMAGE_OK;
 
 	ui_message(e->name, T("正在读取…"));
-	if (!(error = src_open(ip, path, 0xFFFFFFFF))) {
-		r = image_show(src_read);
-		if (r == IMAGE_READ && src.left)
-			error = read_error(ip, path);
+	if (!(error = file_open(path, 0, 0xFFFFFFFF))) {
+		r = image_show(file_read);
+		if (r == IMAGE_READ && file_left())
+			error = read_error(path);
 		else if (r == IMAGE_READ || r == IMAGE_BAD)
 			error = T("打不开：图像格式不支持，或文件已损坏。");
-		src_close();
+		file_close();
 	}
 	if (error)
 		ui_text(e->name, error);
@@ -206,80 +134,475 @@ static void view_image(const char *ip, const char *path, const struct entry *e)
 			ev = ui_wait();
 }
 
-/* ---------------------------------------------------------------- 文件的操作 */
+/* ---------------------------------------------------------------- 文件和文件夹的操作 */
 
-static void delete_file(const char *path, const char *name)
+/* 打开 path 所在的盘；网络主机不用打开 */
+static bool mount_for(const char *path)
 {
-	static char text[PATH_MAX_LEN + 512];
-	FRESULT     r;
+	char     name[60];
+	uint32_t sectors;
 
-	snprintf(text, sizeof(text), T("删除后不能恢复：\n%s"), name);
-	if (!ui_confirm(T("删除文件"), text))
-		return;
-	r = f_unlink(path);
-	if (r != FR_OK)
-		ui_text(T("删除文件"), r == FR_DENIED ? T("没有删除：文件是只读的。") : ON_USB(path) ? T("删除失败。请检查 USB 盘。") : T("删除失败。请检查 SD 卡。"));
+	return ON_NET(path) || (ON_USB(path) ? fs_mount_usb(name, sizeof(name), &sectors) > 0 : fs_try_mount());
+}
+
+/* path 是 top 本身，或者在它里面 */
+static bool inside(const char *path, const char *top)
+{
+	int n = strlen(top);
+
+	return !strncmp(path, top, n) && (!path[n] || path[n] == '/');
+}
+
+#define TREE_DEPTH 32 /* 最多几层文件夹 */
+
+/* 正在处理的文件或文件夹。进出下一层时，路径跟着加长、截短 */
+static struct {
+	char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
+	/* 刚取到的一项 */
+	char name[FF_LFN_BUF + 1];
+	bool dir;
+	DIR  dirs[TREE_DEPTH];
+	/* 网络主机上的文件夹一次列 512 项：现在列着的是哪一层，从第几项起，共几项，后面还有没有；各层取到第几项 */
+	int  listed, first, count, at[TREE_DEPTH];
+	bool more;
+	bool made; /* 复制文件夹时，最外面那个已由这里建好 */
+	bool can_stop; /* 删除时按 K0 能停。清理半份、移动后删原来的不能停 */
+} tree;
+
+static bool open_dir(const char *path, int level)
+{
+	tree.at[level] = 0;
+	tree.listed    = -1;
+	return ON_NET(path) || f_opendir(&tree.dirs[level], path) == FR_OK;
+}
+
+/* 取文件夹 path 的下一项，包括隐藏的。没有了返回 false，出错时 *error 是原因。
+ * deleting：取过的都已删掉，重新列时从头开始 */
+static bool next_entry(const char *path, int level, bool deleting, const char **error)
+{
+	static FILINFO info;
+	struct entry  *e;
+
+	if (!ON_NET(path)) {
+		if (f_readdir(&tree.dirs[level], &info) != FR_OK)
+			*error = read_error(path);
+		strcpy(tree.name, info.fname);
+		tree.dir = info.fattrib & AM_DIR;
+		return !*error && *tree.name;
+	}
+	if (tree.listed != level || (tree.at[level] == tree.first + tree.count && tree.more)) {
+		if (deleting)
+			tree.at[level] = 0;
+		tree.first  = tree.at[level];
+		tree.count  = net_list(path, true, tree.first, false, &tree.more, error);
+		tree.listed = level;
+		if (*error)
+			return false;
+	}
+	if (tree.at[level] >= tree.first + tree.count)
+		return false;
+	e = dir_list[tree.at[level]++ - tree.first];
+	strcpy(tree.name, e->name);
+	tree.dir = e->dir;
+	return true;
+}
+
+#define STOPPED T("已停止，没有留下不完整的内容。")
+#define TOO_LONG T("路径太长，打不开。")
+#define TOO_DEEP T("文件夹层数太多。")
+
+/* 删除 path，文件夹连同里面的全部内容。出错或停下时返回原因，path 停在那一项 */
+static const char *delete_tree(char *path, bool dir, int level)
+{
+	const char *error = NULL;
+	int         len   = strlen(path);
+
+	if (tree.can_stop && ui_back())
+		return ""; /* 自己停的，不用说明 */
+	if (dir) {
+		if (level == TREE_DEPTH)
+			return TOO_DEEP;
+		if (!open_dir(path, level))
+			return read_error(path);
+		while (next_entry(path, level, true, &error)) {
+			if (!path_join(path, tree.name))
+				return TOO_LONG;
+			if ((error = delete_tree(path, tree.dir, level + 1)))
+				return error;
+			path[len] = 0;
+		}
+	}
+	return error ? error : file_remove(path);
+}
+
+static const char *job; /* 正在做什么，作进度页的标题 */
+
+/* 复制和上传时的进度。一次要传很多的，每 0.2 秒画一次；返回 true 表示按了 K0，按得再短也不漏 */
+static bool stopped(const char *text, uint32_t done, uint32_t total)
+{
+	static uint32_t drawn;
+	bool            stop = ui_back();
+
+	if (!done || hal_ms() - drawn >= 200) {
+		ui_progress_stop(job, text, done, total);
+		drawn = hal_ms();
+		stop |= ui_back();
+	}
+	return stop;
 }
 
 static bool copying(uint32_t done, uint32_t total)
 {
-	ui_progress(T("复制"), T("正在读回校验…"), done, total);
-	return true;
+	return !stopped(T("正在读回校验…"), done, total);
+}
+
+/* 网络主机和 USB 盘都要用 USB，来回切换慢，所以有网络主机时一次读很多，读完再写 */
+#define CHUNK 0x400000
+
+/* 读文件 tree.from：从第 done 字节起的 n 字节，放到 buf。网络主机上的每次现开现关，别的已经打开了 */
+static const char *read_part(uint8_t *buf, uint32_t done, uint32_t n, uint32_t size, const char *name)
+{
+	const bool     net   = ON_NET(tree.from);
+	const char    *error = net ? file_open(tree.from, done, n) : NULL;
+	const bool     opened = net && !error;
+	const uint8_t *data;
+
+	for (uint32_t got = 0, k; !error && got < n; got += k) {
+		if (!(k = file_read(&data)) || k > n - got)
+			error = read_error(tree.from);
+		else
+			memcpy(buf + got, data, k);
+		if (!error && stopped(name, done + got / 2, size))
+			error = STOPPED;
+	}
+	if (opened)
+		file_close();
+	return error;
+}
+
+/* 把文件 tree.from 复制成新文件 tree.to */
+static const char *copy_file(void)
+{
+	const bool     net = ON_NET(tree.from);
+	const char    *error = NULL;
+	uint32_t       room, chunk = net || ON_NET(tree.to) ? CHUNK : 32768;
+	uint8_t       *buf = hal_spare(&room);
+	uint64_t       size;
+	char           name[UI_LEFT];
+	bool           dir, verified;
+
+	if (chunk > room)
+		chunk = room & ~0xFFFFu;
+	if (file_stat(tree.from, &size, &dir, &error) <= 0)
+		return error ? error : read_error(tree.from);
+	if (size > 0xFFFFFFFF)
+		return T("超过 4 GB 的文件不能复制。");
+	snprintf(name, sizeof(name), "%s", strrchr(tree.to, '/') + 1);
+	shorten(name, LCD_W - 40);
+	if (!net && (error = file_open(tree.from, 0, 0xFFFFFFFF)))
+		return error;
+	error = store_open(tree.to, false);
+	for (uint32_t done = 0, n; !error && done < size; done += n) {
+		n     = size - done < chunk ? size - done : chunk;
+		error = read_part(buf, done, n, size, name);
+		for (uint32_t pos = 0, k; !error && pos < n; pos += k) {
+			k     = n - pos < 32768 ? n - pos : 32768;
+			error = store_write(buf + pos, k);
+			if (!error && stopped(name, done + (n + pos + k) / 2, size))
+				error = STOPPED;
+		}
+	}
+	if (!net)
+		file_close();
+	if (!error)
+		error = store_finish(true, copying, &verified);
+	if (error) {
+		store_abort();
+	} else if (!verified) {
+		file_remove(tree.to);
+		error = STOPPED;
+	}
+	return error;
+}
+
+/* 把 tree.from 复制成 tree.to */
+static const char *copy_tree(bool dir, int level)
+{
+	const char *error;
+	int         from = strlen(tree.from), to = strlen(tree.to);
+
+	if (!dir)
+		return copy_file();
+	if (level == TREE_DEPTH)
+		return TOO_DEEP;
+	if (ui_back())
+		return STOPPED;
+	if ((error = file_mkdir(tree.to)))
+		return error;
+	tree.made = true;
+	if (!open_dir(tree.from, level))
+		return read_error(tree.from);
+	while (!error && next_entry(tree.from, level, false, &error)) {
+		if (!path_join(tree.from, tree.name) || !path_join(tree.to, tree.name))
+			error = TOO_LONG;
+		else
+			error = copy_tree(tree.dir, level + 1);
+		tree.from[from] = tree.to[to] = 0;
+	}
+	return error;
+}
+
+/* 复制，失败时不留下半份 */
+static const char *copy_all(bool dir)
+{
+	const char *error;
+	int         to = strlen(tree.to);
+
+	job = T("复制");
+	ui_message(job, T("正在读取…"));
+	tree.made = false;
+	error     = copy_tree(dir, 0);
+	if (error && tree.made) { /* 不是自己建的不能删 */
+		tree.to[to] = 0;
+		delete_tree(tree.to, true, 0);
+	}
+	return error;
 }
 
 /* 复制到另一张盘的根目录，同名的不覆盖 */
-static void copy_file(const char *from, const struct entry *e)
+static void copy_over(const char *from, const struct entry *e)
 {
-	static char    to[PATH_MAX_LEN];
-	const bool     usb = !ON_USB(from); /* 目的地 */
-	const char    *error;
-	const uint8_t *data;
-	uint32_t       done = 0, sectors;
-	char           name[60];
-	bool           verified;
-	int            n;
+	const bool  usb = !ON_USB(from); /* 目的地 */
+	const char *error;
 
-	if (e->size > 0xFFFFFFFF) {
-		ui_text(T("复制"), T("超过 4 GB 的文件不能复制。"));
-		return;
-	}
 	ui_message(T("复制"), T("正在读取…"));
-	if (usb ? fs_mount_usb(name, sizeof(name), &sectors) <= 0 : !fs_try_mount()) {
-		ui_text(T("复制"), usb ? T("读取失败。请检查 USB 盘。") : T("读取失败。请检查 SD 卡。"));
-		return;
-	}
-	snprintf(to, sizeof(to), "%s/%s", usb ? USB_ROOT : "", e->name);
-	if (!(error = src_open(NULL, from, 0xFFFFFFFF))) {
-		error = store_open(to);
-		while (!error && (n = src_read(&data))) {
-			ui_progress(T("复制"), e->name, done, e->size);
-			error = store_write(data, n);
-			done += n;
-		}
-		if (!error && src.left)
-			error = read_error(NULL, from);
-		src_close();
-		if (!error)
-			error = store_finish(true, copying, &verified);
-		if (error)
-			store_abort();
-	}
+	snprintf(tree.from, sizeof(tree.from), "%s", from);
+	snprintf(tree.to, sizeof(tree.to), "%s/%s", usb ? USB_ROOT : "", e->name);
+	if (!mount_for(tree.to))
+		error = read_error(tree.to);
+	else
+		error = copy_all(false);
 	ui_text(T("复制"), error ? error : usb ? T("已复制到 USB 盘的根目录，并读回校验。") : T("已复制到 TF 卡的根目录，并读回校验。"));
 }
 
-static enum action { RUN, BURN, IMAGE, TEXT, INFO, DELETE, TO_USB, TO_SD } actions[5];
+/* ---- 上传到 Google Drive */
+
+static struct {
+	char     name[UI_LEFT];
+	uint32_t done, size; /* done：正在传的这一段的开头 */
+} up;
+
+static bool uploading(uint32_t sent) /* 每一段先读后传，各算一半 */
+{
+	return !stopped(up.name, up.done + (sent - up.done) / 2 + (up.size - up.done < DRIVE_SMALL ? up.size - up.done : DRIVE_SMALL) / 2, up.size);
+}
+
+static bool waiting(uint32_t sent)
+{
+	return !ui_back();
+}
+
+static const char *upload_file(const char *name)
+{
+	const bool  net = ON_NET(tree.from);
+	const char *error = NULL;
+	uint32_t    room, n;
+	uint8_t    *buf = hal_spare(&room); /* 有十几 MB */
+	uint64_t    size;
+	bool        dir, quit = false;
+
+	if (file_stat(tree.from, &size, &dir, &error) <= 0)
+		return error ? error : read_error(tree.from);
+	if (size > 0xFFFFFFFF)
+		return T("超过 4 GB 的文件不能复制。");
+	error = drive_open(name, waiting, &quit);
+	if (quit)
+		return STOPPED;
+	if (error || (!net && (error = file_open(tree.from, 0, 0xFFFFFFFF))))
+		return error;
+	up.size = size;
+	up.done = 0;
+	do {
+		n     = size - up.done < DRIVE_SMALL ? size - up.done : DRIVE_SMALL;
+		error = read_part(buf, up.done, n, size, up.name);
+		if (!error)
+			error = drive_write(buf, n, up.done + n == size, uploading, &quit);
+		if (quit)
+			error = STOPPED;
+		up.done += n;
+	} while (!error && up.done < size);
+	if (!net)
+		file_close();
+	return error;
+}
+
+static void upload(const char *path, const struct entry *e)
+{
+	static char text[PATH_MAX_LEN + 256], name[FF_LFN_BUF + 1];
+	const char *error;
+
+	strcpy(name, e->name); /* 列表会更新 */
+	strcpy(tree.from, path);
+	snprintf(up.name, sizeof(up.name), "%s", name);
+	shorten(up.name, LCD_W - 40);
+	if (!esp32_online())
+		return;
+	job = T("上传到 Google Drive");
+	ui_message(job, T("正在连接…"));
+	error = upload_file(name);
+	hal_log("[drive] %s: %s\n", path, error ? error : "verified");
+	snprintf(text, sizeof(text), T("已上传，大小和 MD5 都对：\n%s\n%lu 字节"), name, (unsigned long)up.size);
+	ui_text(job, error ? error : text);
+}
+
+/* 选了“复制”或“移动”的文件或文件夹，等着粘贴。path 为空表示没有 */
+static struct {
+	char path[PATH_MAX_LEN];
+	bool dir, cut;
+} clip;
+
+static void forget(const char *path) /* path 已改名或删除 */
+{
+	if (inside(clip.path, path))
+		*clip.path = 0;
+}
+
+/* path 指的已有同名的，就在名称后面加编号 */
+static const char *free_name(char *path, bool dir)
+{
+	static char ext[FF_LFN_BUF + 1];
+	const char *error = NULL;
+	char       *name = strrchr(path, '/') + 1, *end = dir ? NULL : strrchr(name, '.');
+	uint64_t    size;
+	bool        is_dir;
+
+	if (!end || end == name)
+		end = path + strlen(path);
+	snprintf(ext, sizeof(ext), "%s", end);
+	for (int i = 2; file_stat(path, &size, &is_dir, &error) > 0 && i < 1000; i++)
+		snprintf(end, path + PATH_MAX_LEN - end, " (%d)%s", i, ext);
+	return error;
+}
+
+/* 把 clip 粘贴到文件夹 dir。成功返回 NULL，tree.to 是新的路径 */
+static const char *paste(const char *dir)
+{
+	const bool  same = same_disk(dir, clip.path);
+	const char *error;
+
+	if (clip.dir && inside(dir, clip.path))
+		return T("不能放进它自己里面。");
+	strcpy(tree.to, dir);
+	if (!path_join(tree.to, strrchr(clip.path, '/') + 1))
+		return TOO_LONG;
+	if (clip.cut && !strcmp(tree.to, clip.path))
+		return T("它已经在这里了。");
+	ui_message(T("粘贴"), T("正在读取…"));
+	if (!same && !mount_for(clip.path))
+		return read_error(clip.path);
+	if ((error = free_name(tree.to, clip.dir)))
+		return error;
+	strcpy(tree.from, clip.path);
+	if (clip.cut && same) {
+		if ((error = file_move(tree.from, tree.to)))
+			return error;
+	} else {
+		if ((error = copy_all(clip.dir)))
+			return error;
+		if (clip.cut && delete_tree(tree.from, clip.dir, 0)) {
+			static char text[PATH_MAX_LEN + 256];
+			snprintf(text, sizeof(text), T("已复制过来，但原来的没有删完：\n%s"), tree.from);
+			*clip.path = 0;
+			return text;
+		}
+	}
+	if (clip.cut)
+		*clip.path = 0;
+	return NULL;
+}
+
+static void delete_entry(char *path, const struct entry *e)
+{
+	static char text[PATH_MAX_LEN + 768];
+	const bool  dir   = e->dir; /* 列网络文件夹时 e 会被覆盖 */
+	const char *title = dir ? T("删除") : T("删除文件");
+	const char *error;
+
+	snprintf(text, sizeof(text), dir ? T("文件夹和里面的全部内容都会删除，不能恢复：\n%s") : T("删除后不能恢复：\n%s"), e->name);
+	if (!ui_confirm(title, text))
+		return;
+	forget(path);
+	ui_frame(title, T("K0：停止"));
+	gfx_text(20, 100, LCD_W - 40, T("正在删除…"), C_TEXT, 1);
+	gfx_flush();
+	tree.can_stop = true;
+	error         = delete_tree(path, dir, 0);
+	tree.can_stop = false;
+	if (!error)
+		return;
+	if (dir)
+		snprintf(text + snprintf(text, sizeof(text), T("删除没有完成，停在：\n%s"), path), 256, "\n%s", error);
+	ui_text(title, dir ? text : error);
+}
+
+/* 让用户输入名称，接在文件夹 dir 后面成为 path。name 是原来的名称，光标停在第 cursor 个字节前 */
+static bool ask_name(const char *title, const char *dir, char *name, int cursor, char *path)
+{
+	static const char bad[] = "\\ / : * ? \" < > |";
+	static char       text[256];
+
+	while (ui_input_at(title, name, FF_LFN_BUF + 1, cursor)) {
+		cursor = strlen(name);
+		strcpy(path, dir);
+		if (!name[strspn(name, " ")] || *name == '.' || strpbrk(name, "\\/:*?\"<>|")) {
+			snprintf(text, sizeof(text), T("名称不能为空，不能以 . 开头，也不能含有：\n%s"), bad);
+			ui_text(title, text);
+		} else if (!path_join(path, name)) {
+			ui_text(title, T("路径太长，打不开。"));
+		} else {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* 新建文件或文件夹，path 是它的路径 */
+static const char *create(const char *path, bool dir)
+{
+	const char *error;
+	bool        verified;
+
+	if (dir)
+		return file_mkdir(path);
+	error = store_open(path, false);
+	if (!error)
+		error = store_finish(false, NULL, &verified);
+	if (error)
+		store_abort();
+	return error;
+}
+
+static enum action { RUN, BURN, IMAGE, TEXT, INFO, DELETE, TO_USB, TO_SD, EDIT, COPY, MOVE, PASTE, RENAME, NEW_FILE, NEW_DIR, UPLOAD } actions[9];
 
 static void action_item(int i, char *left, char *right)
 {
-	static const char *const name[] = {"运行（重启进入）", "烧录到 ESP32-S3", "查看图像", "查看文本", "属性", "删除", "复制到 USB 盘", "复制到 TF 卡"};
+	static const char *const name[] = {"运行（重启进入）", "烧录到 ESP32-S3", "查看图像", "查看文本", "属性", "删除", "复制到 USB 盘", "复制到 TF 卡",
+	                                   "编辑文本", "复制", "移动", "粘贴", "重命名", "新建文件", "新建文件夹", "上传到 Google Drive"};
+	static char              text[FF_LFN_BUF + 1];
+
 	strcpy(left, T(name[actions[i]]));
+	if (actions[i] == PASTE) { /* 右边写要粘贴的是什么 */
+		strcpy(text, strrchr(clip.path, '/') + 1);
+		shorten(text, 160);
+		strcpy(right, text);
+	}
 }
 
-/* 只有 SD 卡上的文件能运行和烧录；SD 卡和 USB 盘上的能复制、删除；网络上的只能看。place 是给人看的完整路径 */
-static void file_menu(const char *ip, const char *path, const char *place, const struct entry *e)
+/* 短按文件。只有 SD 卡上的文件能运行和烧录；网络上的在这里只能看，改动用长按。place 是给人看的完整路径 */
+static void file_menu(char *path, const char *place, const struct entry *e)
 {
 	struct ui_pos pos = {0, 0};
-	bool          card = !ip && !ON_USB(path);
+	const bool    net = ON_NET(path), card = !net && !ON_USB(path);
 	int           i, n = 0;
 
 	if (card && has_ext(e->name, ".bit"))
@@ -288,7 +611,7 @@ static void file_menu(const char *ip, const char *path, const char *place, const
 		actions[n++] = BURN;
 	actions[n++] = has_ext(e->name, ".png") || has_ext(e->name, ".jpg") || has_ext(e->name, ".jpeg") ? IMAGE : TEXT;
 	actions[n++] = INFO;
-	if (!ip) {
+	if (!net) {
 		actions[n++] = DELETE;
 		actions[n++] = card ? TO_USB : TO_SD;
 	}
@@ -298,13 +621,93 @@ static void file_menu(const char *ip, const char *path, const char *place, const
 	switch (actions[i]) {
 	case RUN: run_bitstream(path); break;
 	case BURN: esp32_burn(path, false); break;
-	case IMAGE: view_image(ip, path, e); break;
-	case TEXT: view_text(ip, path, e); break;
+	case IMAGE: view_image(path, e); break;
+	case TEXT: view_text(path, e); break;
 	case INFO: view_info(place, e); break;
 	case TO_USB:
-	case TO_SD: copy_file(path, e); break;
-	case DELETE: delete_file(path, e->name); break;
+	case TO_SD: copy_over(path, e); break;
+	default: delete_entry(path, e); break;
 	}
+}
+
+/* 长按。e 是选中的一项，没有时为 NULL；dir 是所在的文件夹，粘贴和新建都在这里面。
+ * 换了名称或多出一项时写进 focus，光标停在它上面 */
+static void hold_menu(const char *dir, const char *place, const struct entry *e, char *focus)
+{
+	static char   path[PATH_MAX_LEN], name[FF_LFN_BUF + 1];
+	struct ui_pos pos   = {0, 0};
+	const char   *error = NULL, *title = e ? e->name : place;
+	char         *dot;
+	const bool    shares = ON_NET(dir) && !strchr(dir + 2, '/'); /* 列着的是共享名，只能复制出来 */
+	int           i, n = 0;
+
+	strcpy(path, dir);
+	if (e && !path_join(path, e->name)) {
+		ui_text(T("文件管理"), T("路径太长，打不开。"));
+		return;
+	}
+	if (e && !e->dir)
+		actions[n++] = EDIT;
+	if (e)
+		actions[n++] = COPY;
+	if (e && !shares)
+		actions[n++] = MOVE;
+	if (!shares && *clip.path)
+		actions[n++] = PASTE;
+	if (e && !shares) {
+		actions[n++] = RENAME;
+		actions[n++] = DELETE;
+	}
+	if (!shares) {
+		actions[n++] = NEW_FILE;
+		actions[n++] = NEW_DIR;
+	}
+	if (e && !e->dir)
+		actions[n++] = UPLOAD;
+	if (!n || (i = ui_list(title, T("按下：执行　K0：返回"), n, action_item, &pos, 0)) < 0)
+		return;
+	title = T("新建文件");
+	switch (actions[i]) {
+	case EDIT:
+		if (e->readonly)
+			ui_text(e->name, T("文件是只读的，不能修改。"));
+		else
+			edit_text(path, e->name);
+		break;
+	case COPY:
+	case MOVE:
+		strcpy(clip.path, path);
+		clip.dir  = e->dir;
+		clip.cut  = actions[i] == MOVE;
+		ui_text(clip.cut ? T("移动") : T("复制"), T("已记下。\n打开要放的文件夹，长按，选“粘贴”。"));
+		break;
+	case PASTE:
+		title = T("粘贴");
+		if (!(error = paste(dir)))
+			strcpy(focus, strrchr(tree.to, '/') + 1);
+		break;
+	case RENAME:
+		title = T("重命名");
+		strcpy(name, e->name);
+		dot = e->dir ? NULL : strrchr(name, '.');
+		if (!ask_name(title, dir, name, dot ? dot - name : (int)strlen(name), tree.to) || !strcmp(name, e->name))
+			break;
+		if (!(error = file_move(path, tree.to))) {
+			forget(path);
+			strcpy(focus, name);
+		}
+		break;
+	case DELETE: delete_entry(path, e); break;
+	case UPLOAD: upload(path, e); break;
+	case NEW_DIR: title = T("新建文件夹"); /* 往下 */
+	default:
+		strcpy(name, actions[i] == NEW_DIR ? "" : ".txt");
+		if (ask_name(title, dir, name, 0, path) && !(error = create(path, actions[i] == NEW_DIR)))
+			strcpy(focus, name);
+		break;
+	}
+	if (error)
+		ui_text(title, error);
 }
 
 /* ---------------------------------------------------------------- 经 ESP32-S3 取得的内容 */
@@ -396,115 +799,112 @@ static void scan(bool first)
 		read_hosts();
 }
 
-/* 执行一条列目录的命令，结果放进 dir_list。返回项数；出错时说明原因，连不上返回 -2，其他返回 -1 */
-static int read_remote(const char *title, const char *command, bool sort, bool *truncated)
-{
-	char line[640];
-	int  n     = 0;
-	bool ok;
-
-	*truncated = false;
-	ui_message(title, T("正在读取…"));
-	line[0] = 0;
-	if (agent_send("%s", command))
-		while (agent_line(line, sizeof(line), 15000, &ok)) {
-			struct entry *e;
-			char         *p = line + 6;
-
-			if (strncmp(line, "entry ", 6))
-				continue;
-			if (n == DIR_MAX) {
-				*truncated = true;
-				continue;
-			}
-			e           = dir_item(n);
-			e->dir      = strtoul(p, &p, 10);
-			e->readonly = strtoul(p, &p, 10);
-			e->size     = strtoull(p, &p, 10);
-			e->time     = fat_time(strtoul(p, &p, 10));
-			from_hex(p + (*p == ' '), e->name, sizeof(e->name));
-			if (sort)
-				dir_sort(n);
-			n++;
-		}
-	if (!strcmp(line, "ok"))
-		return n;
-	ui_text(title, NET_ERROR(line));
-	return strcmp(line, "err denied") && strcmp(line, "err missing") ? -2 : -1;
-}
-
 /* ---------------------------------------------------------------- 浏览目录 */
 
-/* 网络主机的 ip 不为 NULL，它的第一级是共享名；usb 是 USB 盘，已挂载；其余是 SD 卡。place 是标题里的名字 */
-static void browse(const char *ip, bool usb, const char *place)
+static char *pick, *pick_shown; /* 正在选录到哪里：选好的文件夹和给人看的写法放到这里；平时 pick 为 NULL */
+static bool  picked; /* 选好了，一级级退出 */
+static int   head;   /* 列表第一行是“录到这里”时为 1 */
+
+static void browse_item(int i, char *left, char *right)
 {
-	static char  full[PATH_MAX_LEN + 2] = USB_ROOT; /* USB 盘用全部，其余用 path */
-	char *const  path = full + 2, *const file = usb ? full : path;
-	static char  name[FF_LFN_BUF + 1], title[PATH_MAX_LEN + 64], command[2 * PATH_MAX_LEN + 32];
+	if (i < head)
+		strcpy(left, T("录到这里"));
+	else
+		entry_item(i - head, left, right);
+}
+
+/* 从 root 开始逐级看：SD 卡是 "/"；USB 盘是 "1:/"，已挂载；网络主机是 "//IP"，它的第一级是共享名。
+ * place 是标题里的名字。选位置时只列文件夹，第一行是“录到这里” */
+static void browse(const char *root, const char *place)
+{
+	static char path[PATH_MAX_LEN], name[FF_LFN_BUF + 1], title[PATH_MAX_LEN + 64];
 	/* 进入下级目录时记下各级的位置，返回时光标回到屏上原处 */
 	static struct ui_pos levels[32];
+	const int            top  = strlen(root);
+	const char *const    tail = path + top - (root[top - 1] == '/'); /* 标题里 place 后面的部分 */
+	const bool           net = ON_NET(root), card = !net && !ON_USB(root);
 	int                  depth = 0;
-	struct ui_pos        pos   = {0, 0};
+	struct ui_pos        pos   = {.hold = true};
 
-	if (!ip && !usb && !fs_mount())
+	if (card && !fs_mount())
 		return;
-	strcpy(path, "/");
+	strcpy(path, root);
 	name[0] = 0;
 
 	for (;;) {
-		bool truncated;
-		int  n, i = -1, len = strlen(path);
+		const char *error = NULL;
+		bool        truncated;
+		int         n, i = -1, len = strlen(path);
 
-		snprintf(title, sizeof(title), "%s%s", place, len > 1 ? path : "");
-		if (ip) {
-			i = snprintf(command, sizeof(command), "ls %s ", ip);
-			to_hex(path + 1, command + i);
-			n = read_remote(place, command, true, &truncated);
+		head = pick && !(net && len == top); /* 不能录到共享外面 */
+		snprintf(title, sizeof(title), "%s%s", place, len > top ? tail : "");
+		if (net) {
+			ui_message(place, T("正在读取…"));
+			n = net_list(path, false, 0, true, &truncated, &error);
+			if (error)
+				ui_text(place, error);
 			if (n == -2)
 				return;
-		} else if ((n = dir_read(file, NULL, &truncated)) < 0) { /* 卡被拔出等：重新挂载，回到根目录 */
-			if (usb) {
-				ui_text(place, read_error(ip, file));
+		} else if ((n = dir_read(path, NULL, &truncated)) < 0) { /* 卡被拔出等：重新挂载，回到根目录 */
+			if (!card) {
+				ui_text(place, read_error(path));
 				return;
 			}
 			if (!fs_mount())
 				return;
-			strcpy(path, "/");
-			pos   = (struct ui_pos){0, 0};
+			strcpy(path, root);
+			pos   = (struct ui_pos){.hold = true};
 			depth = 0;
 			continue;
 		}
-		for (int k = 0; *name && k < n; k++) /* 从下级回来，光标停在刚离开的目录上 */
+		for (int k = 0; pick && k < n; k++) /* 文件夹排在前面 */
+			if (!dir_list[k]->dir)
+				n = k;
+		for (int k = 0; *name && k < n; k++) /* 从下级回来，光标停在刚离开的目录上；新建等之后停在新的一项上 */
 			if (!strcmp(dir_list[k]->name, name))
-				pos.sel = k;
+				pos.sel = k + head;
 		name[0] = 0;
 		i       = n < 0 ? -1 : ui_list(title,
-		                               n == 0      ? T("空目录　K0：上一级")
-		                               : truncated ? T("只列出前 512 项　K0：上一级")
-		                                           : T("按下：打开　K0：上一级"),
-		                               n, entry_item, &pos, 0);
-		if (i < 0) {
-			char *slash = strrchr(path, '/');
-			if (len == 1)
-				return;
-			strcpy(name, slash + 1);
-			slash[slash == path] = 0;
-			pos = --depth < 32 ? levels[depth] : (struct ui_pos){0, 0};
+		                               n + head == 0 ? T("空目录　长按：操作　K0：上一级")
+		                               : truncated   ? T("前 512 项　长按：操作　K0：上一级")
+		                                             : T("按下：打开　长按：操作　K0：上一级"),
+		                               n + head, browse_item, &pos, 0);
+		if (i == UI_HOLD) {
+			i = pos.sel - head;
+			hold_menu(path, title, i >= 0 && i < n ? dir_list[i] : NULL, name);
 			continue;
 		}
+		if (i < 0) {
+			char *slash = strrchr(path, '/');
+			if (len == top)
+				return;
+			strcpy(name, slash + 1);
+			if (slash - path < top)
+				strcpy(path, root);
+			else
+				*slash = 0;
+			pos = --depth < 32 ? levels[depth] : (struct ui_pos){.hold = true};
+			continue;
+		}
+		if (head && i-- == 0) {
+			strcpy(pick, path);
+			strcpy(pick_shown, title);
+			picked = true;
+			return;
+		}
 		if (!path_join(path, dir_list[i]->name)) {
-			ui_text(T("文件管理"), T("路径太长，打不开。"));
+			ui_text(T("文件管理"), TOO_LONG);
 			continue;
 		}
 		if (dir_list[i]->dir) {
 			if (depth < 32)
 				levels[depth] = pos;
 			depth++;
-			pos = (struct ui_pos){0, 0};
+			pos = (struct ui_pos){.hold = true};
 			continue;
 		}
-		snprintf(title, sizeof(title), "%s%s", place, path);
-		file_menu(ip, file, title, dir_list[i]);
+		snprintf(title, sizeof(title), "%s%s", place, tail);
+		file_menu(path, title, dir_list[i]);
 		path[len] = 0;
 	}
 }
@@ -563,6 +963,7 @@ static void storage_item(int i, char *left, char *right)
 {
 	static const char *const name[] = {"Flash", "SDRAM", SD_NAME};
 
+	i += !!pick; /* 不能录到 Flash */
 	strcpy(left, name[i]);
 	if (i == 2)
 		strcpy(right, sd_size);
@@ -581,14 +982,18 @@ static void board(void)
 			size_text(sd_size, (uint64_t)hal_sd_sectors() * 512);
 		else
 			strcpy(sd_size, T("无卡或不可读"));
-		i = ui_list("Icepi Zero", T("按下：打开　K0：返回"), 3, storage_item, &pos, 0);
+		i = ui_list("Icepi Zero", T("按下：打开　K0：返回"), 3 - !!pick, storage_item, &pos, 0);
+		if (i >= 0)
+			i += !!pick;
 		if (i == 0)
 			show_flash();
+		else if (i == 1 && pick)
+			*pick = 0, strcpy(pick_shown, "SDRAM"), picked = true;
 		else if (i == 1)
 			show_sdram();
 		else if (i == 2)
-			browse(NULL, false, SD_NAME);
-		else
+			browse("/", SD_NAME);
+		if (i < 0 || picked)
 			return;
 	}
 }
@@ -598,7 +1003,7 @@ static void usb_disk(void)
 	ui_message(disk_name, T("正在读取…"));
 	open_disk();
 	if (disk > 0)
-		browse(NULL, true, disk_name);
+		browse(USB_ROOT "/", disk_name);
 	else
 		ui_text(disk_name, disk < 0 || !disk_sectors ? T("读取失败。请检查 USB 盘。")
 		                                             : T("打不开：没有 FAT32 或 exFAT 分区。"));
@@ -612,6 +1017,7 @@ static void esp_item(int i, char *left, char *right)
 static void esp_board(void)
 {
 	struct ui_pos pos = {0, 0};
+	const char   *error = NULL;
 	bool          truncated;
 	int           n;
 
@@ -619,12 +1025,17 @@ static void esp_board(void)
 		ui_text("ESP32-S3", NEED_AGENT);
 		return;
 	}
-	while (ui_list("ESP32-S3", T("按下：打开　K0：返回"), 1, esp_item, &pos, 0) >= 0)
-		if ((n = read_remote("ESP32-S3", "parts", false, &truncated)) >= 0)
+	while (ui_list("ESP32-S3", T("按下：打开　K0：返回"), 1, esp_item, &pos, 0) >= 0) {
+		ui_message("ESP32-S3", T("正在读取…"));
+		if ((n = agent_list("parts", false, &truncated, &error)) >= 0)
 			show("ESP32-S3/Flash", n);
+		else
+			ui_text("ESP32-S3", error);
+	}
 }
 
-/* 第一级的各行：Icepi Zero、ESP32-S3、USB 盘、各主机；没接的不列 */
+/* 第一级的各行：Icepi Zero、ESP32-S3、USB 盘、各主机；没接的不列。
+ * 选录到哪里时，ESP32-S3 那一行换成 Google Drive，经它上传 */
 enum { BOARD, ESP, DISK, HOST };
 
 static int address(int i, int *host)
@@ -646,8 +1057,8 @@ static void address_item(int i, char *left, char *right)
 	switch (address(i, &host)) {
 	case BOARD: strcpy(left, "Icepi Zero"); break;
 	case ESP:
-		strcpy(left, "ESP32-S3");
-		strcpy(right, version < AGENT_FILES ? T("要更新配套程序") : *esp_ip ? esp_ip : T("Wi-Fi 未连接"));
+		strcpy(left, pick ? DRIVE_NAME : "ESP32-S3");
+		strcpy(right, version < (pick ? AGENT_DRIVE : AGENT_FILES) ? T("要更新配套程序") : *esp_ip ? esp_ip : T("Wi-Fi 未连接"));
 		break;
 	case DISK:
 		strcpy(left, disk_name);
@@ -664,17 +1075,16 @@ static void address_item(int i, char *left, char *right)
 	shorten(left, LCD_W - 30 - gfx_text_width(right));
 }
 
-void app_files(void)
+static void run(const char *title)
 {
 	struct ui_pos pos = {0, 0, true};
-	char          ip[16], name[64];
+	char          ip[32], name[64];
 
-	ui_message(T("文件管理"), T("正在连接…"));
+	ui_message(title, T("正在连接…"));
 	scan(true);
 	for (;;) {
-		int  host, i = ui_list(T("文件管理"), T("按下：打开　K0：返回"), 1 + esp + (disk >= 0) + n_hosts, address_item,
+		int  host, i = ui_list(title, T("按下：打开　K0：返回"), 1 + esp + (disk >= 0) + n_hosts, address_item,
 		                       &pos, 1000);
-		bool again = false;
 
 		if (i == UI_REFRESH) {
 			scan(false);
@@ -686,17 +1096,42 @@ void app_files(void)
 		}
 		switch (address(i, &host)) {
 		case BOARD: board(); break;
-		case ESP: esp_board(); break;
-		case DISK:
-			usb_disk();
-			again = true; /* 要重新连接 ESP32-S3 */
+		case ESP:
+			if (!pick)
+				esp_board();
+			else if (version < AGENT_DRIVE)
+				ui_text(DRIVE_NAME, NEED_AGENT);
+			else
+				strcpy(pick, DRIVE_ROOT), strcpy(pick_shown, DRIVE_NAME), picked = true;
 			break;
+		case DISK: usb_disk(); break;
 		case HOST:
-			strcpy(ip, hosts[host].ip); /* 列表会更新 */
+			snprintf(ip, sizeof(ip), NET_ROOT "%s", hosts[host].ip); /* 列表会更新 */
 			strcpy(name, hosts[host].name);
-			browse(ip, false, name);
+			browse(ip, name);
 			break;
 		}
-		scan(again);
+		if (picked) {
+			usb_close();
+			return;
+		}
+		scan(false);
 	}
+}
+
+void app_files(void)
+{
+	pick   = NULL;
+	picked = false;
+	run(T("文件管理"));
+}
+
+bool files_pick(char *dir, char *shown)
+{
+	pick       = dir;
+	pick_shown = shown;
+	picked     = false;
+	run(T("录到"));
+	pick = NULL;
+	return picked;
 }

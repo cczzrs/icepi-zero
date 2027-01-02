@@ -260,6 +260,52 @@ int hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68]
 	return n;
 }
 
+void hal_usb_send(uint32_t token, bool data1, const void *p, uint32_t n)
+{
+	usbhost_sender_base_write((uint32_t)p);
+	usbhost_sender_token_write(token | data1 << 24);
+	usbhost_sender_length_write(n);
+}
+
+bool hal_usb_sending(uint32_t *sent, bool *data1, bool *failed)
+{
+	uint32_t status = usbhost_sender_status_read(); /* 先看状态：停下以后 sent 不再变 */
+
+	*sent   = usbhost_sender_sent_read();
+	*failed = status & 2;
+	*data1  = status & 4;
+	return status & 1;
+}
+
+void hal_usb_send_stop(void)
+{
+	usbhost_sender_stop_write(1);
+}
+
+/* ---------------------------------------------------------------- MD5 */
+
+void hal_md5_start(const uint32_t s[4], const void *p, uint32_t blocks)
+{
+	while (md5_busy_read()) /* 上一次的结果没人要了 */
+		;
+	md5_state0_write(s[0]);
+	md5_state1_write(s[1]);
+	md5_state2_write(s[2]);
+	md5_state3_write(s[3]);
+	md5_base_write((uint32_t)p);
+	md5_blocks_write(blocks);
+}
+
+void hal_md5_wait(uint32_t s[4])
+{
+	while (md5_busy_read())
+		;
+	s[0] = md5_state0_read();
+	s[1] = md5_state1_read();
+	s[2] = md5_state2_read();
+	s[3] = md5_state3_read();
+}
+
 /* ---------------------------------------------------------------- 重启 */
 
 void hal_reboot(void)

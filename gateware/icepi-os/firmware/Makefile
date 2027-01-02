@@ -5,8 +5,8 @@ include $(BUILD)/software/include/generated/variables.mak
 include $(SOC_DIRECTORY)/software/common.mak
 
 OUT     := $(BUILD)/firmware
-OBJECTS := $(addprefix $(OUT)/, crt0.o main.o hal_icepi.o sd.o gfx.o ui.o fs.o clock.o image.o png.o jpeg.o usb.o font.o \
-             app_settings.o app_files.o app_hardware.o app_programs.o app_monitor.o app_record.o store.o app_system.o app_esp32.o sha256.o esp32.o usbhost.o lang.o strings.o ff.o ffunicode.o)
+OBJECTS := $(addprefix $(OUT)/, crt0.o main.o hal_icepi.o sd.o gfx.o ui.o fs.o file.o drive.o clock.o image.o png.o jpeg.o usb.o font.o \
+             app_settings.o app_files.o app_edit.o app_hardware.o app_programs.o app_monitor.o app_record.o store.o app_system.o app_esp32.o sha256.o esp32.o usbhost.o lang.o strings.o ff.o ffunicode.o)
 FATFS   := $(addprefix $(OUT)/fatfs/, ff.c ff.h ffunicode.c diskio.h ffconf.h)
 
 CFLAGS += -O2 -I$(OUT) -I$(OUT)/fatfs -I.

@@ -276,7 +276,7 @@ void rom_finish(void)
 
 bool agent_send(const char *fmt, ...)
 {
-	char    buf[1200] = "\n@"; /* 先结束可能留下的半行 */
+	static char buf[2400] = "\n@"; /* 先结束可能留下的半行 */
 	va_list ap;
 	int     n;
 
@@ -358,6 +358,7 @@ void from_hex(const char *s, char *out, int size)
 }
 
 char agent_release[16];
+int  agent_number;
 
 int agent_version(uint32_t timeout_ms)
 {
@@ -369,7 +370,7 @@ int agent_version(uint32_t timeout_ms)
 	agent_release[0] = 0;
 	do {
 		if (!agent_send("id"))
-			return 0;
+			return agent_number = 0;
 		while (agent_line(line, sizeof(line), 200, &ok))
 			sscanf(line, "id icepi-agent %d %15s", &version, agent_release);
 	} while (!version && hal_ms() - t0 < timeout_ms);
@@ -377,7 +378,7 @@ int agent_version(uint32_t timeout_ms)
 		while (agent_line(line, sizeof(line), 500, &ok))
 			if (!strncmp(line, "time ", 5))
 				clock_set(strtoul(line + 5, NULL, 10));
-	return version;
+	return agent_number = version;
 }
 
 /* ---------------------------------------------------------------- MD5（RFC 1321） */

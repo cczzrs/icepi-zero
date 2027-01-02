@@ -5,6 +5,8 @@
 """
 
 import hashlib
+import http.server
+import json
 import os
 import random
 import re
@@ -16,6 +18,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.parse
 import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
@@ -83,7 +86,7 @@ def esp_merged(size, seed, text=b""):
     return bytes(d)
 
 
-AGENT = esp_merged(300000, 1, b"icepi-agent 5 1.0.0\0")
+AGENT = esp_merged(300000, 1, b"icepi-agent 7 1.0.0\0")
 ESP_FILES = {
     "esp32/a-agent.bin": AGENT,
     "esp32/b-app.bin": esp_app(100001, 2),
@@ -121,7 +124,7 @@ def build():
           "-I", OUT, "-I", FW]
     objs = []
     for src, extra in [("main.c", ["-Dmain=firmware_main"]), ("gfx.c", ["-Dgfx_text=gfx_text_real", "-Dgfx_flush=gfx_flush_real", "-Dgfx_small=gfx_small_real"]),
-                       ("ui.c", []), ("fs.c", []), ("clock.c", []), ("image.c", []), ("png.c", []), ("jpeg.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []),
+                       ("ui.c", []), ("fs.c", []), ("file.c", []), ("drive.c", []), ("clock.c", []), ("image.c", []), ("png.c", []), ("jpeg.c", []), ("usb.c", []), ("lang.c", []), ("strings.c", []), ("app_settings.c", []), ("app_files.c", []), ("app_edit.c", []),
                        ("app_hardware.c", []), ("app_programs.c", []), ("app_monitor.c", []), ("app_record.c", []), ("store.c", []), ("app_system.c", []), ("sha256.c", []),
                        ("app_esp32.c", []), ("esp32.c", []), ("usbhost.c", []), ("font.S", []),
                        (os.path.join(OUT, "ff.c"), []), (os.path.join(OUT, "ffunicode.c"), []),
@@ -129,7 +132,7 @@ def build():
         obj = os.path.join(OUT, os.path.basename(src) + ".o")
         subprocess.run(cc + extra + ["-c", src, "-o", obj], cwd=FW, check=True)
         objs.append(obj)
-    for src in ("test/serve_glue.cpp", "esp32/src/serve.cpp"):
+    for src in ("test/serve_glue.cpp", "esp32/src/serve.cpp", "test/drive_glue.cpp", "esp32/src/drive.cpp"):
         obj = os.path.join(OUT, os.path.basename(src) + ".o")
         subprocess.run(["c++", "-std=c++17", "-g", "-O1", "-Wall", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-I", os.path.join(HERE, "arduino"), "-c", os.path.join(ROOT, src), "-o", obj], check=True)
@@ -366,7 +369,7 @@ class TestFirmware(FirmwareCase):
         """源码里的界面文字都有译文，译文里没有多余的条目。"""
         import json
         keys, used = set(json.loads(read(os.path.join(ROOT, "tools", "strings.json")))), set()
-        for f in ("main", "ui", "fs", "app_settings", "app_files", "app_hardware", "app_programs", "app_esp32", "app_system", "app_monitor", "app_record", "store"):
+        for f in ("main", "ui", "fs", "file", "drive", "app_settings", "app_files", "app_edit", "app_hardware", "app_programs", "app_esp32", "app_system", "app_monitor", "app_record", "store"):
             src = re.sub(r"/\*.*?\*/", "", read(os.path.join(FW, f + ".c")).decode(), flags=re.S)
             for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', src):
                 if re.search(r"[^\x00-\x7f]", lit):
@@ -377,7 +380,7 @@ class TestFirmware(FirmwareCase):
     def test_browse(self):
         s = self.run_fw(SD + "s:root n o s:docs o s:sub b s:up b s:root2 b b b s:menu")
         self.assertEqual(s["root"].split("|")[1:],
-                         ["TF Card", "按下：打开　K0：上一级", "bit", "目录 >", "文档", "目录 >",
+                         ["TF Card", "按下：打开　长按：操作　K0：上一级", "bit", "目录 >", "文档", "目录 >",
                           "readme.txt", f"{len(FILES['readme.txt'])} B -", "二进制.dat", "256 B -", "空文件.txt", "0 B -"])
         self.assertIn("深层文件名", s["sub"])
         self.assertIn("|TF Card/文档/子目录|", s["sub"])
@@ -621,7 +624,7 @@ class TestESP32(FirmwareCase):
         self.assertEqual(read(self.esp), AGENT.ljust(ESP_SIZE, b"\xff"))
 
     def test_wifi(self):
-        password = "o " + "n "*26 + "o " + "p "*26 + "o " + "n "*62 + "o s:typed " + "n "*34 + "s:end o "
+        password = "o " + "n "*26 + "o " + "p "*26 + "o " + "n "*62 + "o s:typed " + "n "*36 + "s:end o "
         s = self.run_esp("n o s:off o s:scan o s:ask " + password + "s:on b s:menu")
         self.assertIn("|网络|未连接|", s["off"])
         self.assertIn("|家里|  -48 dBm|Guest 1|开放  -71 dBm", s["scan"])
@@ -1043,6 +1046,8 @@ class TestDisk(FirmwareCase):
 class TestRecord(FirmwareCase):
     """监控板的速度、发送路径、录制三页，存 TF 卡和 USB 盘，两者互相复制，Wi-Fi 输出。监控板的模型在 hal_host.c。"""
     ENTER = "p o " + "n "*6 + "o "  # 主菜单 → 监控板 → 录制：录到、最多、读回校验、开始、内存里的内容
+    TO_SD  = "o o n o o "  # 录到 → Icepi Zero → TF Card → 录到这里（根目录）
+    TO_USB = "o n o o "    # 录到 → USB 盘 → 录到这里
     WIFI  = "p o " + "n "*5 + "o n n n n o "  # → 发送路径 → Wi-Fi：连接方式、热点密码、最多、开始（光标在这里）
     KEEP  = {"我的视频/a.mp4": random.Random(3).randbytes(3000000), "说明.txt": b"keep me\n"}
 
@@ -1108,49 +1113,50 @@ class TestRecord(FirmwareCase):
 
     def test_live(self):
         """边录边存，环形内存很小，要转很多圈；每次都是新文件。"""
-        for target, image in (("o ", self.img), ("o o ", self.disk)):
+        for target, image in ((self.TO_SD, self.img), (self.TO_USB, self.disk)):
             for no in (1, 2):
                 with self.subTest(target=target, no=no):
                     s = self.run_fw(self.ENTER + target + "n o o o " + "n n o t:已保存 s:done", FW_DISK=self.disk, FW_RING="131072")
                     want = self.text(1000000)
                     self.assertIn(f"rom250-000{no}.txt|{len(want)} 字节", s["done"])
                     self.assertIn("已保存并校验", s["done"])
-                    self.assertEqual(self.cat(image, f"/rom250/rom250-000{no}.txt"), want)
-        self.assertEqual(self.ls(self.disk, "/rom250"), ["rom250-0001.txt", "rom250-0002.txt"])
+                    self.assertEqual(self.cat(image, f"/rom250-000{no}.txt"), want)
+        self.assertEqual([n for n in self.ls(self.disk, "/") if n.startswith("rom250")], ["rom250-0001.txt", "rom250-0002.txt"])
         self.check_kept()
 
     def test_big(self):
         """100 MB 存到 USB 盘，比环形内存大得多；放不下的先说清楚，不动盘。"""
-        s = self.run_fw(self.ENTER + "o o n o n n o t:已保存 s:done", FW_DISK=self.disk)
-        self.assertEqual(self.cat(self.disk, "/rom250/rom250-0001.txt"), self.text(100000000))
+        s = self.run_fw(self.ENTER + self.TO_USB + "n o n n o t:已保存 s:done", FW_DISK=self.disk)
+        self.assertEqual(self.cat(self.disk, "/rom250-0001.txt"), self.text(100000000))
         self.check_kept()
         before = read(self.disk)
-        s = self.run_fw(self.ENTER + "o o n o o n n o s:no", FW_DISK=self.disk)
+        s = self.run_fw(self.ENTER + self.TO_USB + "n o o n n o s:no", FW_DISK=self.disk)
         self.assertRegex(s["no"].replace("|", ""), "空间不够：要 544 MB，只剩 2[0-9] MB")
         self.assertEqual(read(self.disk), before)
-        s = self.run_fw(self.ENTER + "o n o n n o s:no")
+        s = self.run_fw(self.ENTER + self.TO_SD + "n o n n o s:no")
         self.assertIn("空间不够：要 100 MB", s["no"])
 
     def test_stop(self):
         """中途按 K0：已录的照样存下；校验中途按 K0：留下文件，说明没有校验；关掉校验。"""
-        s = self.run_fw(self.ENTER + "o n n n o " + "s:x "*40 + "b t:已保存 s:done", FW_SLOW="1")
-        got = self.cat(self.img, "/rom250/rom250-0001.txt")
+        s = self.run_fw(self.ENTER + self.TO_SD + "n n n o " + "s:x "*40 + "b t:已保存 s:done", FW_SLOW="1")
+        got = self.cat(self.img, "/rom250-0001.txt")
         self.assertTrue(1000 < len(got) < 7000000)
         self.assertEqual(got, self.text(len(got)))
         self.assertIn(f"{len(got)} 字节", s["done"])
         self.assertIn("K0：停下并保存", s["x"])
-        s = self.run_fw(self.ENTER + "o n n n o t:读回 b t:没有校验 s:done")
-        self.assertEqual(self.cat(self.img, "/rom250/rom250-0002.txt"), self.text(8000000))
-        s = self.run_fw(self.ENTER + "o n n o n o t:已保存 s:done")
+        s = self.run_fw(self.ENTER + self.TO_SD + "n n n o t:读回 b t:没有校验 s:done")
+        self.assertEqual(self.cat(self.img, "/rom250-0002.txt"), self.text(8000000))
+        s = self.run_fw(self.ENTER + self.TO_SD + "n n o n o t:已保存 s:done")
         self.assertIn("已保存，没有校验", s["done"])
         s = self.run_fw(self.ENTER + "n n n o " + "s:x "*20 + "b t:MB s:done", FW_SLOW="1")  # 录进内存也能提前停
         self.assertRegex(s["done"], r"内存里的内容\|[0-9.]+ [KM]B")
         s = self.run_fw(self.ENTER + "n n n o t:7.99 n o n o b t:查看 s:back")      # 存内存里的内容时按 K0 是取消
-        self.assertEqual(self.ls(self.img, "/rom250"), ["rom250-0001.txt", "rom250-0002.txt", "rom250-0003.txt"])
+        self.assertEqual([n for n in self.ls(self.img, "/") if n.startswith("rom250-")], ["rom250-0001.txt", "rom250-0002.txt", "rom250-0003.txt"])
+        self.assertEqual(self.ls(self.img, "/rom250"), [])
 
     def test_failures(self):
         """写保护、写到一半写不进去、拔卡：说明原因，不留下 .part，原来的文件不变。"""
-        start = self.ENTER + "o o n n n o "
+        start = self.ENTER + self.TO_USB + "n n n o "
         for env, why in (({"FW_DISK_RO": "1"}, "写 USB 盘失败"), ({"FW_DISK_FAIL": "3000"}, "写 USB 盘失败")):
             with self.subTest(env):
                 shutil.copy(os.path.join(OUT, "keep_exfat.img"), self.disk)
@@ -1159,9 +1165,9 @@ class TestRecord(FirmwareCase):
                 self.assertIn("开始录制", s["page"])
                 for name, data in self.KEEP.items():
                     self.assertEqual(self.cat(self.disk, "/" + name), data)
-        s = self.run_fw(start + "s:why")                                              # 没有接盘
+        s = self.run_fw(self.ENTER + self.TO_USB + "U n n n o s:why", FW_DISK=self.disk)  # 选好之后拔掉了盘
         self.assertIn("请检查 USB 盘", s["why"])
-        s = self.run_fw(self.ENTER + "o n n n o " + "s:x "*30 + "x t:失败 s:why b s:page", FW_SLOW="1")
+        s = self.run_fw(self.ENTER + self.TO_SD + "n n n o " + "s:x "*30 + "x t:失败 s:why b s:page", FW_SLOW="1")
         self.assertIn("写 SD 卡失败", s["why"])
 
     def test_usb_retries(self):
@@ -1169,9 +1175,9 @@ class TestRecord(FirmwareCase):
         for env in ({"FW_DISK_ERRORS": "50"}, {"FW_DISK_ERRORS": "7"}, {"FW_DISK_NOSYNC": "1"}, {"fat": "1"}):
             with self.subTest(env):
                 shutil.copy(os.path.join(OUT, "keep_fat.img" if env.pop("fat", 0) else "keep_exfat.img"), self.disk)
-                s = self.run_fw(self.ENTER + "o o n o o o n n o t:已保存 s:done", FW_DISK=self.disk, **env)
+                s = self.run_fw(self.ENTER + self.TO_USB + "n o o o n n o t:已保存 s:done", FW_DISK=self.disk, **env)
                 self.assertIn("已保存并校验", s["done"])
-                self.assertEqual(self.cat(self.disk, "/rom250/rom250-0001.txt"), self.text(1000000))
+                self.assertEqual(self.cat(self.disk, "/rom250-0001.txt"), self.text(1000000))
                 self.check_kept()
 
     def test_copy_delete(self):
@@ -1305,9 +1311,9 @@ class TestRecord(FirmwareCase):
                 s.update(self.run_fw(self.ENTER + "s:r5 n n n o t:7.99 s:r6 n o s:r7 n o t:0001 s:r8 b n o t:0001 s:r9 b n o s:ra b b p p o p o n o n n o s:rb",
                                      FW_DISK=self.disk))
                 clip()
-                s.update(self.run_fw(self.ENTER + "o n n n o " + "s:rc "*60 + "b " + "s:rd "*300, FW_SLOW="1"))
+                s.update(self.run_fw(self.ENTER + "o s:ro o s:rp n o s:rq o s:rr " + "n n n o " + "s:rc "*60 + "b " + "s:rd "*300, FW_SLOW="1"))
                 clip()
-                s.update(self.run_fw(self.ENTER + "o o n n n o " + "s:re "*400, FW_DISK=self.disk, FW_DISK_RO="1"))
+                s.update(self.run_fw(self.ENTER + self.TO_USB + "s:rs n n n o " + "s:re "*400, FW_DISK=self.disk, FW_DISK_RO="1"))
                 clip()
                 shutil.copy(os.path.join(OUT, "keep_exfat.img"), self.disk)
                 s.update(self.run_fw("n o n o n o s:rf n n n o s:rg b o n n n o s:rh", FW_DISK=self.disk))
@@ -1317,8 +1323,800 @@ class TestRecord(FirmwareCase):
                 clip()
                 for n in s:
                     if i > 2:
-                        self.assertFalse(re.search("[\u4e00-\u9fff]", re.sub("我的视频|说明|家里", "", s[n])), (n, s[n]))
+                        self.assertFalse(re.search("[\u4e00-\u9fff]", re.sub("我的视频|说明|家里|文档", "", s[n])), (n, s[n]))
                     os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"rec{i}_{n}.ppm"))
+
+
+class TestManage(FirmwareCase):
+    """长按菜单：复制、移动、粘贴、重命名、删除、新建、编辑文本；录到哪里的选择。"""
+    KEYS  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+    FILES = {"a.txt": "one\r\n第二行 two\r\n\r\nend".encode(), "docs/x.txt": b"x"*10, "docs/sub/y.bin": random.Random(5).randbytes(100000),
+             "docs/.hid": b"hidden", "z/q.txt": b"q", "中文.txt": b"cn"}  # 根目录：docs、z、a.txt、中文.txt
+    DISK  = "n o n o "  # 主菜单 → 文件管理 → USB 盘
+    DONE  = "t:上一级 "  # 做完了，回到列表
+    cat, ls, text = (staticmethod(f) for f in (TestRecord.cat, TestRecord.ls, TestRecord.text))
+    rows  = TestFiles.rows
+
+    @classmethod
+    def setUpClass(cls):
+        make_image(cls.FILES, os.path.join(OUT, "manage.img"))
+        make_image({"u/v.txt": b"v"*5000, "w.txt": b"w"}, os.path.join(OUT, "manage_usb.img"), "--mkfs-exfat")
+
+    def setUp(self):
+        super().setUp()
+        self.disk = os.path.join(OUT, "mdisk.img")
+        shutil.copy(os.path.join(OUT, "manage.img"), self.img)
+        shutil.copy(os.path.join(OUT, "manage_usb.img"), self.disk)
+
+    def type(self, *items):
+        """在输入页依次按键：字符串逐字输入，数字 -4 到 -1 是 ←、→、删除、完成。"""
+        out, at, n = "", 0, len(self.KEYS) + 4
+        for item in items:
+            for k in ([item % n] if isinstance(item, int) else map(self.KEYS.index, item)):
+                d   = (k - at) % n
+                out += "n "*d if d <= n - d else "p "*(n - d)
+                out += "o "
+                at  = k
+        return out
+
+    def tree(self, image, path):
+        """一个文件夹里全部文件的路径和内容。"""
+        out = {}
+        for name in self.ls(image, path or "/"):
+            data = self.cat(image, f"{path}/{name}")
+            out.update({f"{path}/{name}": data} if data is not None else {f"{path}/{name}/": None, **self.tree(image, f"{path}/{name}")})
+        return out
+
+    DOCS = {"/x.txt": FILES["docs/x.txt"], "/sub/": None, "/sub/y.bin": FILES["docs/sub/y.bin"], "/.hid": b"hidden"}
+
+    def check_docs(self, image, path):
+        self.assertEqual(self.tree(image, path), {path + k: v for k, v in self.DOCS.items()})
+
+    def test_menus(self):
+        """短按照旧；长按的内容随选中的是什么而变。"""
+        s = self.run_fw(SD + "s:root h s:dir b n n h s:file b o s:short b n n h n o s:noted b h s:paste")
+        self.assertEqual(s["root"].split("|")[1:3], ["TF Card", "按下：打开　长按：操作　K0：上一级"])
+        self.assertEqual(list(self.rows(s["dir"])), ["复制", "移动", "重命名", "删除", "新建文件", "新建文件夹"])
+        self.assertEqual(list(self.rows(s["file"])), ["编辑文本", "复制", "移动", "重命名", "删除", "新建文件", "新建文件夹", "上传到 Google Drive"])
+        self.assertEqual(list(self.rows(s["short"])), ["查看文本", "属性", "删除", "复制到 USB 盘"])
+        self.assertIn("选“粘贴”", s["noted"].replace("|", ""))
+        self.assertEqual(self.rows(s["paste"])["粘贴"], "中文.txt")
+        make_image({"._x": b""}, self.img)
+        s = self.run_fw(SD + "s:empty h s:menu")
+        self.assertIn("空目录　长按：操作", s["empty"])
+        self.assertEqual(list(self.rows(s["menu"])), ["新建文件", "新建文件夹"])
+
+    def test_copy(self):
+        """同一张卡：复制整个文件夹（含隐藏的文件）；粘贴在原处的自动编号；不能放进自己里面。"""
+        s = self.run_fw(SD + "h o b n o h n n n o " + self.DONE + "s:z b "  # docs → z/
+                        "h n n o " + self.DONE + "s:root")                             # 再粘贴到根目录，那里已有 docs
+        self.assertIn("|docs|", s["z"])
+        self.check_docs(self.img, "/z/docs")
+        self.check_docs(self.img, "/docs (2)")
+        self.check_docs(self.img, "/docs")
+        self.assertIn("|docs (2)|", s["root"])
+        s = self.run_fw(SD + "h o b o h n n o s:self b o h n n n o s:sub")
+        for shot in ("self", "sub"):
+            self.assertIn("不能放进它自己里面", s[shot])
+        self.check_docs(self.img, "/docs")
+        s = self.run_fw(SD + "n n n h n o b h n n n o " + self.DONE + "s:f")      # a.txt 还在 docs (2) 之后
+        self.assertIn("|a (2).txt|", s["f"])
+        self.assertEqual(self.cat(self.img, "/a (2).txt"), self.FILES["a.txt"])
+
+    def test_move(self):
+        s = self.run_fw(SD + "h n o b h n n o s:here b n o h n n n o " + self.DONE + "s:z b s:root")
+        self.assertIn("它已经在这里了", s["here"])
+        self.check_docs(self.img, "/z/docs")
+        self.assertNotIn("|docs|", s["root"])
+        # 到 USB 盘：校验过才删原来的。根目录：z、a.txt、中文.txt
+        s = self.run_fw(SD + "o h n o b b b b n o h n n o " + self.DONE + "s:usb h s:gone", FW_DISK=self.disk)
+        self.assertIn("|docs|", s["usb"])
+        self.assertNotIn("粘贴", s["gone"])  # 移动过就不能再粘贴
+        self.check_docs(self.disk, "/docs")
+        self.assertEqual(self.tree(self.img, "/z"), {"/z/q.txt": b"q"})
+        self.assertEqual(self.cat(self.disk, "/u/v.txt"), b"v"*5000)
+        # 从 USB 盘移回来
+        s = self.run_fw(self.DISK + "h n o b b p o n n o h n n o " + self.DONE + "s:back", FW_DISK=self.disk)
+        self.check_docs(self.img, "/docs")
+        self.assertEqual(self.tree(self.disk, ""), {"/u/": None, "/u/v.txt": b"v"*5000, "/w.txt": b"w"})
+
+    def test_rename_new(self):
+        s = self.run_fw(SD + "n n h n n n o s:name " + self.type(-2, "b1", -1) + "s:renamed "      # a.txt：光标在 .txt 前
+                        "h n n n n n o s:new " + self.type("n.w", -1) + "s:file "
+                        "h n n n n n n o " + self.type(-1) + "s:empty b " + self.type("a/b", -1) + "s:slash b " + self.type(-2, -2, -2, "d ir", -1) + "s:dir")
+        self.assertIn("|a.txt|", s["name"])
+        self.assertIn("|b1.txt|", s["renamed"])
+        self.assertEqual(self.cat(self.img, "/b1.txt"), self.FILES["a.txt"])
+        self.assertIsNone(self.cat(self.img, "/a.txt"))
+        self.assertIn("|.txt|", s["new"])
+        self.assertEqual(self.cat(self.img, "/n.w.txt"), b"")
+        self.assertEqual(self.selected_row("file"), 3)
+        for shot in ("empty", "slash"):
+            self.assertIn("名称不能为空", s[shot])
+        self.assertIn("d ir", self.ls(self.img, "/"))
+        self.assertEqual(self.selected_row("dir"), 0)
+        # 已有同名的都不动
+        s = self.run_fw(SD + "n n n h n n n o " + self.type(-2, -2, "n.w", -1) + "s:same b "
+                        "h n n n n n o " + self.type("n.w", -1) + "s:same2")
+        for shot in ("same", "same2"):
+            self.assertIn("没有覆盖", s[shot].replace("|", ""))
+
+    def test_rename_case(self):
+        s = self.run_fw(SD + "n h n n o " + self.type(-2, "Z9", -1) + "s:dir h n n o " + self.type(-2, -1) + "s:case")
+        self.assertIn("|Z9|", s["dir"])
+        self.assertEqual(self.cat(self.img, "/Z/q.txt"), b"q")
+        s = self.run_fw(SD + "n n n h n n n o " + self.type(-4, -3, -2, -2, "q", -1) + "s:cn")         # 汉字一次删一个
+        self.assertEqual(self.cat(self.img, "/q.txt"), b"cn")
+        self.assertIn("|q.txt|", s["cn"])
+
+    def test_delete_folder(self):
+        s = self.run_fw(SD + "h n n n o s:ask o s:kept h n n n o n o " + self.DONE + "s:gone")
+        self.assertIn("里面的全部内容都会删除", s["ask"].replace("|", ""))
+        self.assertIn("|docs|", s["kept"])
+        self.assertNotIn("|docs|", s["gone"])
+        self.assertEqual(self.ls(self.img, "/"), [n for n in self.ls(os.path.join(OUT, "manage.img"), "/") if n != "docs"])
+        # 删到一半按 K0：停下并说明停在哪里
+        make_image({f"many/{i:03}": b"x" for i in range(300)}, self.img)
+        s = self.run_fw(SD + "h n n n o n o " + "s:x "*20 + "b t:停在 s:stop")
+        self.assertIn("/many/", s["stop"])
+        self.assertTrue(0 < len(self.ls(self.img, "/many")) < 300)
+        shutil.copy(os.path.join(OUT, "manage.img"), self.img)
+        # 复制过的已删除，就不能再粘贴
+        s = self.run_fw(SD + "h o b h n n n n o n o " + self.DONE + "h s:menu", FW_DISK=self.disk)
+        self.assertNotIn("粘贴", s["menu"])
+
+    def test_deep(self):
+        """超过 512 项的文件夹、很多层的文件夹都能复制和删除。"""
+        files = {f"many/{i:04}.t": b"%d" % i for i in range(700)} | {"/".join(["d"]*30) + "/e.txt": b"deep"}
+        make_image(files, self.img)
+        s = self.run_fw(SD + "n h o b b b n o h n n o " + self.DONE, FW_DISK=self.disk)
+        self.assertEqual(len(self.ls(self.disk, "/many")), 700)
+        self.assertEqual(self.cat(self.disk, "/many/0699.t"), b"699")
+        s = self.run_fw(SD + "h o b h n n o " + self.DONE + "p h n n n n o n o " + self.DONE, FW_DISK=self.disk)
+        self.assertEqual(self.cat(self.img, "/" + "/".join(["d (2)"] + ["d"]*29) + "/e.txt"), b"deep")
+        self.assertNotIn("d", self.ls(self.img, "/"))
+
+    def test_failures(self):
+        """写不进去、按 K0、拔掉盘：说明原因，目的地不留半份，原来的不动。"""
+        big = {"docs/a.bin": random.Random(6).randbytes(400000), "docs/b.bin": random.Random(7).randbytes(3000000)}
+        make_image(big, self.img)
+        go = lambda op: SD + f"h {op}b b b n o h n n o "
+        for op in ("o ", "n o "):  # 复制、移动
+            for env, keys, why in (({"FW_DISK_RO": "1"}, "t:失败 ", "写 USB 盘失败"), ({"FW_DISK_FAIL": "2000"}, "t:失败 ", "写 USB 盘失败"),
+                                   ({}, "t:b.bin b t:已停止 ", "没有留下不完整的内容"), ({}, "t:读回 b t:已停止 ", "没有留下不完整的内容")):
+                with self.subTest(op=op, env=env, keys=keys):
+                    shutil.copy(os.path.join(OUT, "manage_usb.img"), self.disk)
+                    s = self.run_fw(go(op) + keys + "s:why", FW_DISK=self.disk, **env)
+                    self.assertIn(why, s["why"].replace("|", ""))
+                    self.assertEqual({f"{k}": self.cat(self.img, "/" + k) for k in big}, big)
+                    self.assertEqual(self.cat(self.disk, "/u/v.txt"), b"v"*5000)
+                    if not env:
+                        self.assertNotIn("docs", self.ls(self.disk, "/"))
+        s = self.run_fw(SD + "h o b b b n o h U n n o t:失败 s:why", FW_DISK=self.disk)
+        self.assertIn("USB 盘", s["why"])
+
+    EDIT = SD + "n n h o "  # a.txt → 编辑文本
+
+    def test_edit(self):
+        """改一行、插入、删除、保存；没改的行和换行方式不变；不保存就不写盘。"""
+        before = read(self.img)
+        s = self.run_fw(self.EDIT + "s:open o s:line " + self.type(" 1", -1) + "s:changed b s:ask b s:more b n o s:list")
+        self.assertEqual(s["open"].split("|")[1:3], ["a.txt", "按下：修改　长按：更多　K0：退出"])
+        self.assertIn("|one|", s["line"])
+        self.assertEqual(s["changed"].split("|")[1], "* a.txt")
+        self.assertIn("|one 1|", s["changed"])
+        self.assertEqual(list(self.rows(s["ask"])), ["保存", "不保存"])
+        self.assertEqual(s["more"], s["changed"])
+        self.assertEqual(read(self.img), before)
+        s = self.run_fw(self.EDIT + "o " + self.type(" 1", -1) + "n o " + self.type(*[-4]*4, -2, "+", -1) +     # 第二行 two：删“行”，改成 +
+                        "h s:menu o " + self.type("new", -1) + "s:new n h n o h n n o s:saved b s:back")
+        self.assertEqual(list(self.rows(s["menu"])), ["在下面插入一行", "删除这一行", "保存"])
+        self.assertEqual(self.selected_row("new"), 2)
+        self.assertEqual(s["saved"].split("|")[1], "a.txt")
+        self.assertIn("长按：操作", s["back"])
+        self.assertEqual(self.cat(self.img, "/a.txt").decode(), "one 1\r\n第二+ two\r\nnew\r\nend")
+        self.assertFalse([n for n in self.ls(self.img, "/") if n.endswith(".part")])
+
+    def test_edit_random(self):
+        """随机改很多次，与 Python 里同样的改法逐字节比对。"""
+        for seed in range(6):
+            rnd   = random.Random(seed)
+            nl    = rnd.choice(["\n", "\r\n"])
+            lines = [rnd.choice(["", "abc", "中文 x", "é"]) for _ in range(rnd.randrange(1, 12))]
+            make_image({"r.txt": nl.join(lines).encode()}, self.img)
+            crlf, script, at = nl == "\r\n" and len(lines) > 1, SD + "h o ", 0
+            for _ in range(40):
+                to     = rnd.randrange(len(lines))
+                script += ("n " if to > at else "p ")*abs(to - at)
+                at, op, text = to, rnd.randrange(4), "".join(rnd.choices("abZ9 ~", k=rnd.randrange(1, 4)))
+                crlf = crlf if len(lines) > 1 else False
+                if op < 2:
+                    cut    = min(rnd.randrange(3), len(lines[at]))
+                    script += "o " + self.type(*[-2]*cut, text, -1)
+                    lines[at] = lines[at][:len(lines[at]) - cut] + text
+                elif op == 2:
+                    script += "h o " + self.type(text, -1)
+                    if len(lines) == 1:
+                        nl = "\n"
+                    lines.insert(at + 1, text)
+                    at += 1
+                else:
+                    script += "h n o "
+                    del lines[at]
+                    lines = lines or [""]
+                    at = min(at, len(lines) - 1)
+            self.run_fw(script + "h n n o")
+            self.assertEqual(self.cat(self.img, "/r.txt"), nl.join(lines).encode(), seed)
+
+    def test_edit_limits(self):
+        """太大、不是文本、行太长的说明原因；空文件能写；64 KB 满了不能再加；写不进去时原来的还在。"""
+        full = (b"x"*99 + b"\n")*655 + b"y"*36
+        make_image({"1.txt": b"", "2.txt": b"a\0b", "3.txt": b"z"*65537, "4.txt": full, "5.txt": b"k"*1024, "6.txt": b"k"*1023}, self.img)
+        s = self.run_fw(SD + "h o o " + self.type("hi", -1) + "b o n h o s:bin b n h o s:big b n h o s:full o " + self.type("+", -1) +
+                        "s:more b b n h o o s:long b b n h o o " + self.type("+", -2, "j", -1) + "b o")
+        self.assertEqual(self.cat(self.img, "/1.txt"), b"hi")
+        self.assertIn("不是文本文件", s["bin"])
+        for shot in ("big", "more"):
+            self.assertIn("超过 64 KB", s[shot])
+        self.assertEqual(self.cat(self.img, "/4.txt"), full)
+        self.assertIn("这一行太长", s["long"])
+        self.assertEqual(self.cat(self.img, "/6.txt"), b"k"*1022 + b"j")
+        s = self.run_fw(self.DISK + "n h o o " + self.type("+", -1) + "b o s:why b s:still", FW_DISK=self.disk, FW_DISK_RO="1")
+        self.assertIn("写 USB 盘失败", s["why"])
+        self.assertEqual(s["still"].split("|")[1], "* w.txt")
+        self.assertEqual(self.cat(self.disk, "/w.txt"), b"w")
+
+    def test_pick(self):
+        """录到哪里：和文件管理一样逐级选，只列能写的地方和文件夹；K0 退出时不变；里面也能新建文件夹。"""
+        rec = TestRecord.ENTER
+        s = self.run_fw(rec + "o s:addr o s:store n o s:root n o s:docs n o o s:picked o b s:kept n o o o n n o t:已保存 s:done", FW_DISK=self.disk)
+        self.assertEqual(s["addr"].split("|")[1], "录到")
+        self.assertEqual(list(self.rows(s["addr"])), ["Icepi Zero", "USB Test SSD"])
+        self.assertEqual(self.rows(s["store"]), {"SDRAM": "32 MB", "TF Card": "64 MB"})
+        self.assertEqual(list(self.rows(s["root"])), ["录到这里", "docs", "z"])  # 没有文件
+        self.assertIn("|TF Card/docs|", s["docs"])
+        for shot in ("picked", "kept"):
+            self.assertIn("|录到|TF Card/docs/sub|", s[shot])
+        self.assertEqual(self.cat(self.img, "/docs/sub/rom250-0001.txt"), self.text(1000000))
+        # USB 盘上新建一个文件夹，录到里面；再选回 SDRAM
+        s = self.run_fw(rec + "o n o h n o " + self.type("rec", -1) + "s:new o o s:picked n o o o n n o t:已保存 b p p p o o o s:ram", FW_DISK=self.disk)
+        self.assertEqual(self.selected_row("new"), 1)
+        self.assertIn("|录到|USB Test SSD/rec|", s["picked"])
+        self.assertEqual(self.cat(self.disk, "/rec/rom250-0001.txt"), self.text(1000000))
+        self.assertIn("|录到|SDRAM|", s["ram"])
+
+    def test_all_languages(self):
+        for i in range(1, 14):
+            with self.subTest(i):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                s = {}
+                def go(script, files={"d/e/f.bin": b"1"*200000, "t.txt": b"one\ntwo", "u.txt": b"0"*70000, "v.txt": b"0"*2000}, **env):
+                    make_image(files, self.img)
+                    shutil.copy(os.path.join(OUT, "manage_usb.img"), self.disk)
+                    s.update(self.run_fw(script, **{"FW_DISK": self.disk, **env}))
+                    self.assertEqual(re.findall(r"^(?:CLIP|ERROR).*", self.out, re.M), [])
+                go("o o " + "n "*i + "o b")
+                go(SD + "s:ma h s:mb o s:mc b o h n n o s:md b b h n o b h n n o s:me b h n n n o " + self.type(-2, -1) + "s:mf b b "
+                   "h n n n n o s:mg n o s:mh")
+                go(SD + "n h s:mi o s:mj h s:mk o " + self.type("x", -1) + "s:ml b s:mm b h n n o b n h o s:mn b n h o o s:mo")
+                go(SD + "s:mp", files={"._x": b""})
+                go(SD + "s:mq", files={f"{k}": b"" for k in range(520)})
+                go(SD + "h o b b b n o h n n o t:f.bin s:mv b " + "s:mr "*30)
+                go(SD + "h n o b b b n o h n n o " + "s:ms "*30, FW_DISK_RO="1")
+                go(SD + "h n n n n o " + self.type("a", -1) + "h n n n n n o " + self.type("a", -1) + "s:mu")
+                for n in s:
+                    if i > 2:
+                        self.assertFalse(re.search("[\u4e00-\u9fff]", s[n]), (n, s[n]))
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"man{i}_{n}.ppm"))
+
+class TestShare(TestManage):
+    """局域网主机上的文件夹：长按的全部操作、编辑、和 TF 卡及 USB 盘互相复制、录到那里。
+    主机是本机目录，配套程序是 esp32_model.c 里的模型；真实的 SMB 代码见 test_smb.py。"""
+    NET   = "n o n n o n o "    # 主菜单 → 文件管理 → 主机（没接 USB 盘时）→ files；共享有 denied、files
+    NET_D = "n o n n n o n o "  # 接着 USB 盘时
+    test_menus = test_copy = test_move = test_rename_new = test_rename_case = test_delete_folder = test_deep = None
+    test_failures = test_edit = test_edit_random = test_edit_limits = test_pick = None
+
+    def setUp(self):
+        super().setUp()
+        self.esp, self.net = os.path.join(OUT, "esp.img"), os.path.join(OUT, "net")
+        write(self.esp, AGENT.ljust(ESP_SIZE, b"\xff"))
+        self.fill(self.FILES)
+
+    def fill(self, files):
+        shutil.rmtree(self.net, ignore_errors=True)
+        self.share = os.path.join(self.net, "192.168.1.50", "files")
+        os.makedirs(os.path.join(self.net, "192.168.1.50", "denied"))
+        os.makedirs(self.share)
+        for name, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(self.share, name)), exist_ok=True)
+            write(os.path.join(self.share, name), data)
+
+    def files(self):
+        """共享里的全部文件。"""
+        return {os.path.relpath(os.path.join(d, f), self.share): read(os.path.join(d, f)) for d, _, fs in os.walk(self.share) for f in fs}
+
+    def go(self, script, disk=False, **env):
+        return self.run_fw(script, FW_ESP=self.esp, FW_NET=self.net, **({"FW_DISK": self.disk} if disk else {}), **env)
+
+    def docs(self, at):
+        return {at + k[4:]: v for k, v in self.FILES.items() if k.startswith("docs/")}
+
+    def test_share_menus(self):
+        s = self.go("n o n n o h s:shares b n o s:root h s:dir b n n h s:file b o s:short")
+        self.assertEqual(list(self.rows(s["shares"])), ["复制"])       # 共享本身不能改
+        self.assertEqual(list(self.rows(s["root"])), ["docs", "z", "a.txt", "中文.txt"])
+        self.assertEqual(list(self.rows(s["dir"])), ["复制", "移动", "重命名", "删除", "新建文件", "新建文件夹"])
+        self.assertEqual(list(self.rows(s["file"])), ["编辑文本", "复制", "移动", "重命名", "删除", "新建文件", "新建文件夹", "上传到 Google Drive"])
+        self.assertEqual(list(self.rows(s["short"])), ["查看文本", "属性"])
+
+    def test_share_inside(self):
+        """在共享里复制、移动、改名、新建、删除。"""
+        want = dict(self.FILES)
+        s = self.go(self.NET + "h o b n o h n n n o " + self.DONE + "b h n n o " + self.DONE + "s:root")      # docs → z/，再放到根目录
+        want |= self.docs("z/docs") | self.docs("docs (2)")
+        self.assertEqual(self.files(), want)
+        self.assertEqual(self.selected_row("root"), 1)
+        s = self.go(self.NET + "h o b o h n n o s:self b b h n o b h n n o s:here b n n o h n n o " + self.DONE + "s:in")  # docs 移到 z/，那里已有 docs
+        self.assertIn("不能放进它自己里面", s["self"])
+        self.assertIn("它已经在这里了", s["here"])
+        want = {k: v for k, v in want.items() if not k.startswith("docs/")} | self.docs("z/docs (2)")
+        self.assertEqual(self.files(), want)
+        s = self.go(self.NET + "h n n o " + self.type(" x", -1) + self.DONE + "s:name "                        # docs (2) 改名
+                    "h n n n n o " + self.type("new", -1) + self.DONE + "h n n n n n n o " + self.type("dd", -1) + self.DONE + "s:dd "
+                    "h n n n o s:ask n o " + self.DONE + "n n n n h n n n n o n o " + self.DONE + "s:end")     # 删 dd，再删最后的 中文.txt
+        self.assertIn("|docs (2) x|", s["name"])
+        self.assertIn("|dd|", s["dd"])
+        self.assertIn("里面的全部内容都会删除", s["ask"].replace("|", ""))
+        want = {k.replace("docs (2)/", "docs (2) x/") if not k.startswith("z/") else k: v for k, v in want.items() if k != "中文.txt"} | {"new.txt": b""}
+        self.assertEqual(self.files(), want)
+        self.assertFalse(os.path.exists(os.path.join(self.share, "dd")))
+        s = self.go(self.NET + "h n n o " + self.type(*[-2]*10, "z", -1) + "s:same")
+        self.assertIn("没有覆盖", s["same"].replace("|", ""))
+        s = self.go(self.NET + "h n n n o n o " + self.DONE + "s:x")                                          # 整个文件夹
+        self.assertEqual(self.files(), {k: v for k, v in want.items() if not k.startswith("docs")})
+
+    def test_share_edit(self):
+        s = self.go(self.NET + "n n h o s:open o " + self.type(" 1", -1) + "h o " + self.type("new", -1) + "h n n o s:saved b s:back")
+        self.assertIn("|第二行 two|", s["open"])
+        self.assertEqual(s["saved"].split("|")[1], "a.txt")
+        want = self.FILES | {"a.txt": "one 1\r\nnew\r\n第二行 two\r\n\r\nend".encode()}
+        self.assertEqual(self.files(), want)
+        s = self.go(self.NET + "n n h o o " + self.type("?", -1) + "h n n o s:why", FW_NET_RO="1")
+        self.assertIn("没有写入权限", s["why"])
+        self.assertEqual(self.files(), want)
+
+    def test_share_card(self):
+        """和 TF 卡互相复制、移动；一个文件夹里有很多项。"""
+        self.go(SD + "h n o b b b n n o n o h n n o " + self.DONE + "s:x")             # 卡上的 docs 移到共享：已有 docs，编号
+        self.assertEqual(self.files(), self.FILES | self.docs("docs (2)"))
+        self.assertNotIn("docs", self.ls(self.img, "/"))
+        self.go(self.NET + "h n o b b b p p o n n o h n n o " + self.DONE + "s:x")     # 共享里的 docs 移到卡上
+        self.check_docs(self.img, "/docs")
+        self.assertEqual(self.files(), {k: v for k, v in self.FILES.items() if k[:5] != "docs/"} | self.docs("docs (2)"))
+        many = {f"many/{i:04}.t": b"%d" % i for i in range(1100)} | {"many/s/.h": b"h", "big.bin": random.Random(9).randbytes(5000000)}
+        self.fill(many)
+        self.go(self.NET + "h o b b b p p o n n o h n n o " + self.DONE + "s:x")
+        self.assertEqual(self.tree(self.img, "/many"), {"/" + k: v for k, v in many.items() if k[:4] == "many"} | {"/many/s/": None})
+        self.go(self.NET + "h n n n o n o " + self.DONE + "s:x")                         # 删除 1101 项
+        self.assertEqual(list(self.files()), ["big.bin"])
+        self.go(self.NET + "h n n o b b b p p o n n o h n n o " + self.DONE + "s:x")   # 5 MB，分两次读；读完删掉原来的
+        self.assertEqual(self.cat(self.img, "/big.bin"), many["big.bin"])
+        self.assertEqual(self.files(), {})
+
+    def test_share_disk(self):
+        """和 USB 盘互相复制：两个设备轮流用 USB。"""
+        big = random.Random(10).randbytes(9000000)
+        self.fill(self.FILES | {"z/big.bin": big})
+        for env in ({}, {"FW_DISK_ERRORS": "50", "FW_ESP_ERRORS": "50"}):
+            with self.subTest(env):
+                shutil.copy(os.path.join(OUT, "manage_usb.img"), self.disk)
+                self.go(self.NET_D + "n h o b b b p o h n n o " + self.DONE + "s:x", True, **env)
+                self.assertEqual(self.tree(self.disk, "/z"), {"/z/q.txt": b"q", "/z/big.bin": big})
+                self.assertEqual(self.cat(self.disk, "/u/v.txt"), b"v"*5000)
+        os.remove(os.path.join(self.share, "z", "big.bin"))
+        self.go(self.DISK.replace("n o n o", "n o n n o") + "n h n o b b n o n o n h n n o " + self.DONE + "s:x", True)  # z 移回共享
+        self.assertEqual(self.files(), self.FILES | {"z (2)/q.txt": b"q", "z (2)/big.bin": big})
+        self.assertEqual(self.ls(self.disk, "/"), ["u", "w.txt"])
+
+    def test_share_failures(self):
+        """不让写、空间不够、内容写错、按 K0、拔掉 ESP32-S3：说明原因，不留半份，原来的都在。"""
+        make_image({"d/a.bin": random.Random(6).randbytes(40000), "d/b.bin": random.Random(7).randbytes(3000000)}, self.img)
+        go = SD + "h n o b b b n n o n o h n n o "
+        for env, keys, why in (({"FW_NET_RO": "1"}, "", "没有写入权限"), ({"FW_NET_FULL": "1000000"}, "t:空间 ", "网络主机的空间不够"),
+                               ({}, "t:b.bin e t:不一致 ", "读回的内容和写入的不一致"), ({}, "t:b.bin b t:已停止 ", "没有留下不完整的内容"),
+                               ({}, "t:读回 b t:已停止 ", "没有留下不完整的内容"), ({}, "t:b.bin u t:失败 ", "写入失败")):
+            with self.subTest(env=env, keys=keys):
+                self.fill(self.FILES)
+                s = self.go(go + keys + "s:why", **env)
+                self.assertIn(why, s["why"].replace("|", ""))
+                self.assertEqual(len(self.tree(self.img, "/d")), 2)
+                if " u " not in " " + keys:  # 断开以后没法收拾
+                    self.assertEqual(self.files(), self.FILES)
+                    self.assertFalse(os.path.exists(os.path.join(self.share, "d")))
+        self.fill(self.FILES)
+        for op, why in (("h n n n o n o ", "停在"), ("h n n o " + self.type("x", -1), "没有写入权限"), ("h n n n n n o " + self.type("x", -1), "没有写入权限")):
+            s = self.go(self.NET + op + "s:why", FW_NET_RO="1")
+            self.assertIn(why, s["why"].replace("|", ""))
+            self.assertIn("没有写入权限", s["why"].replace("|", ""))
+        write(self.esp, esp_merged(300000, 1, b"icepi-agent 5 2.0.0\0").ljust(ESP_SIZE, b"\xff"))
+        for op in ("h o b n h n n o ", "n n h o o " + self.type("x", -1) + "h n n o ", "h n n n n o " + self.type("x", -1)):
+            s = self.go(self.NET + op + "s:old")
+            self.assertIn("配套程序太旧", s["old"])
+        self.assertEqual(self.files(), self.FILES)
+
+    REC = TestRecord.ENTER + "o n n o "  # 录制 → 录到 → 主机（前面是 Google Drive）
+
+    def test_share_record(self):
+        """录到共享里的文件夹：名字不重复、校验、按 K0 提前停；不让写、空间不够、断开时说明原因。"""
+        s = self.go(TestRecord.ENTER + "o s:addr n n o s:shares n o s:root n o o s:picked n o o o n n o t:已保存 s:done b s:page")
+        self.assertEqual(list(self.rows(s["addr"])), ["Icepi Zero", "Google Drive", "NAS-BOX"])
+        self.assertEqual(list(self.rows(s["shares"])), ["denied", "files"])              # 不能录到共享外面
+        self.assertEqual(list(self.rows(s["root"])), ["录到这里", "docs", "z"])
+        self.assertIn("|录到|NAS-BOX/files/docs|", s["picked"])
+        self.assertIn("已保存并校验：//192.168.1.50/files/docs/rom250-0001.txt", s["done"].replace("|", ""))
+        want = self.FILES | {"docs/rom250-0001.txt": self.text(1000000)}
+        self.assertEqual(self.files(), want)
+        self.assertEqual(re.findall(r"^PATHS (\w+)", self.out, re.M), ["10", "00"])
+        here = self.REC + "n o n o o n n n o "
+        s = self.go(here + "s:x "*60 + "b t:已保存 s:done", FW_SLOW="1", FW_RING="65536")
+        got = self.files()["docs/rom250-0002.txt"]
+        self.assertTrue(1000 < len(got) < 7000000)
+        self.assertEqual(got, self.text(len(got)))
+        s = self.go(here + "t:读回 b t:没有校验 s:done")
+        self.assertEqual(self.files()["docs/rom250-0003.txt"], self.text(8000000))
+        before = self.files()
+        for env, keys, why in (({"FW_NET_RO": "1"}, "t:权限 ", "没有写入权限"), ({"FW_NET_FULL": "5000000"}, "", "空间不够：要 8 MB，只剩 5 MB"),
+                               ({"FW_SLOW": "1"}, "s:x "*60 + "u t:失败 ", "写入失败")):
+            s = self.go(here + keys + "s:why", **env)
+            self.assertIn(why, s["why"].replace("|", ""))
+            self.assertEqual({k: v for k, v in self.files().items() if k[-5:] != ".part"}, before)
+
+    def test_all_languages(self):
+        for i in range(1, 14):
+            with self.subTest(i):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                self.fill({"d/f.bin": b"1"*3000, "t.txt": b"one"})
+                make_image({"d/f.bin": b"1"*200000}, self.img)
+                self.go("o o " + "n "*i + "o b")
+                s, steps = {}, [
+                    (self.NET + "h s:na b n h o o " + self.type("x", -1) + "h n n o s:nb", {"FW_NET_RO": "1"}),
+                    (SD + "h o b b b n n o n o h n n o " + "s:nc "*40, {"FW_NET_FULL": "1000"}),
+                    (SD + "h o b b b n n o n o h n n o t:f.bin u " + "s:nd "*1500, {}),
+                    (TestRecord.ENTER + "o s:ne n n o s:nf n o s:ng o s:nh n n n o " + "s:ni "*400, {}),
+                    (self.NET + "h n n n o n o s:nj", {"FW_NET_RO": "1"})]
+                for script, env in steps:
+                    s.update(self.go(script, **env))
+                    self.assertEqual(re.findall(r"^(?:CLIP|ERROR).*", self.out, re.M), [])
+                write(self.esp, esp_merged(300000, 1, b"icepi-agent 5 2.0.0\0").ljust(ESP_SIZE, b"\xff"))
+                s.update(self.go(self.NET + "h n n n n o " + self.type("a", -1) + "s:nk"))
+                self.assertEqual(re.findall(r"^(?:CLIP|ERROR).*", self.out, re.M), [])
+                write(self.esp, AGENT.ljust(ESP_SIZE, b"\xff"))
+                for n in s:
+                    if i > 2:
+                        self.assertFalse(re.search("[\u4e00-\u9fff]", s[n]), (n, s[n]))
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"net{i}_{n}.ppm"))
+
+
+class Google(http.server.ThreadingHTTPServer):
+    """假的 Google：换令牌和上传两个接口，按文档的规定严格检查请求。凭证都是假的。
+    faults：{第几个上传请求（从 1 起）: (怎么出错, 参数)}：cut 收到这么多字节就断开；keep 只留下这么多字节；status 直接答这个状态；
+    lost 都收下了，但应答没送到；expire 令牌提前失效。token_cuts：前几次换令牌时断开；hang_up：每段答完就断开。"""
+    KEYS = {"clientId": "123-abc.apps.googleusercontent.com", "clientSecret": "GO+CS&PX/=1", "refreshToken": "1//0test-_Refresh"}
+    PART = 262144  # Google 的规定：除了最后一段，都要是它的整数倍
+    daemon_threads = True
+
+    def __init__(self, faults={}, folders=("folder-1",), quota=1 << 40, life=3599, token_error=None, corrupt=False, token_cuts=0, hang_up=False):
+        super().__init__(("127.0.0.1", 0), self.Handler)
+        self.faults, self.folders, self.quota, self.life, self.token_error, self.corrupt = faults, folders, quota, life, token_error, corrupt
+        self.token_cuts, self.hang_up, self.links = token_cuts, hang_up, 0
+        self.files, self.sessions, self.log, self.bad, self.tokens, self.valid, self.count = [], {}, [], [], 0, None, 0
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def handle_error(self, request, address):
+        self.bad.append(repr(sys.exc_info()[1]))
+
+    def process_request(self, request, address):
+        self.links += 1
+        super().process_request(request, address)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, status, body=None, **headers):
+            data = json.dumps(body, indent=1).encode() if body else b""
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.close_connection = (status != 308 and "Location" not in headers) or self.server.hang_up  # 开始上传和各段可以共用一条连接
+
+        def refuse(self, status, reason):
+            self.reply(status, {"error": {"code": status, "message": "no", "errors": [{"message": "no", "domain": "global", "reason": reason}]}})
+
+        def stored(self, meta, data):
+            g = self.server
+            if g.corrupt:
+                data = bytes([data[0] ^ 1]) + data[1:]
+            g.files.append((meta["name"], meta.get("parents"), meta["mimeType"], data))
+            self.reply(200, {"size": str(len(data)), "md5Checksum": hashlib.md5(data).hexdigest()})
+
+        def do_POST(self):
+            g, size, url = self.server, int(self.headers["Content-Length"]), urllib.parse.urlsplit(self.path)
+            if url.path == "/token":
+                q = dict(urllib.parse.parse_qsl(self.rfile.read(size).decode(), strict_parsing=True))
+                assert self.headers["Host"] == "oauth2.googleapis.com" and "Authorization" not in self.headers
+                assert self.headers["Content-Type"] == "application/x-www-form-urlencoded"
+                assert q == {"grant_type": "refresh_token", "client_id": g.KEYS["clientId"], "client_secret": g.KEYS["clientSecret"],
+                             "refresh_token": g.KEYS["refreshToken"]}, q
+                if g.token_cuts:
+                    g.token_cuts -= 1
+                    self.close_connection = True
+                    return self.connection.close()
+                if g.token_error:
+                    return self.reply(*g.token_error)
+                g.tokens += 1
+                g.valid = f"ya29.{g.tokens}-" + "x"*1500
+                return self.reply(200, {"access_token": g.valid, "expires_in": g.life, "scope": "x", "token_type": "Bearer"})
+            self.upload(url, size)
+
+        def do_PUT(self):
+            self.upload(urllib.parse.urlsplit(self.path), int(self.headers["Content-Length"]))
+
+        def upload(self, url, size):
+            g, q = self.server, dict(urllib.parse.parse_qsl(url.query))
+            g.count += 1
+            fault, arg = g.faults.get(g.count, ("", 0))
+            g.log.append((q["uploadType"], self.command, size, self.headers["Content-Range"]))
+            assert url.path == "/upload/drive/v3/files" and self.headers["Host"] == "www.googleapis.com"
+            if fault == "expire":
+                g.valid = None
+            if fault == "cut":
+                body = self.rfile.read(arg)
+                if "upload_id" in q and self.headers["Content-Range"][6] != "*":
+                    g.sessions[q["upload_id"]][1].extend(body[:len(body) // g.PART * g.PART])
+                self.close_connection = True
+                return self.connection.close()
+            body = self.rfile.read(size)
+            if len(body) < size:  # 按 K0 停下，或者拔掉了
+                self.close_connection = True
+                return
+            if fault == "status":
+                return self.reply(arg)
+            if self.headers["Authorization"] != f"Bearer {g.valid}":
+                return self.refuse(401, "authError")
+            if q["uploadType"] == "multipart":
+                kind, mark = self.headers["Content-Type"].split("; boundary=")
+                assert kind == "multipart/related"
+                head, rest = body.split(b"\r\n\r\n", 1)
+                assert head == f"--{mark}\r\nContent-Type: application/json; charset=UTF-8".encode(), head
+                meta, rest = rest.split(f"\r\n--{mark}\r\nContent-Type: ".encode(), 1)
+                kind, rest = rest.split(b"\r\n\r\n", 1)
+                meta, end = json.loads(meta), f"\r\n--{mark}--\r\n".encode()
+                assert rest.endswith(end) and meta["mimeType"] == kind.decode()
+                data = rest[:-len(end)]
+                assert len(data) <= 5 << 20
+            elif self.command == "POST":
+                assert self.headers["Content-Type"] == "application/json; charset=UTF-8"
+                meta, data = json.loads(body), b""
+            if "upload_id" not in q:
+                if any(f not in g.folders for f in meta.get("parents", [])):
+                    return self.refuse(404, "notFound")
+                if len(data) > g.quota:
+                    return self.refuse(403, "storageQuotaExceeded")
+                if q["uploadType"] == "multipart":
+                    if fault == "lost":
+                        g.files.append((meta["name"], None, "", data))
+                        self.close_connection = True
+                        return self.connection.close()
+                    return self.stored(meta, data)
+                name = f"s{len(g.sessions)}"
+                g.sessions[name] = (meta, bytearray())
+                return self.reply(200, Location=f"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id={name}")
+            meta, have = g.sessions[q["upload_id"]]
+            what, total = self.headers["Content-Range"].removeprefix("bytes ").split("/")
+            if what != "*":
+                a, b = map(int, what.split("-"))
+                assert a == len(have) and b - a + 1 == size, (what, len(have))
+                assert total != "*" and b + 1 == int(total) or size % g.PART == 0, (what, total)
+                have.extend(body[:arg] if fault == "keep" else body)
+            else:
+                assert size == 0
+            if len(have) > g.quota:
+                return self.refuse(403, "storageQuotaExceeded")
+            if fault == "lost":
+                self.close_connection = True
+                return self.connection.close()
+            if total != "*" and len(have) == int(total):
+                return self.stored(meta, bytes(have))
+            return self.reply(308, **({"Range": f"bytes=0-{len(have) - 1}"} if have else {}))
+
+
+class TestDrive(TestShare):
+    """上传到 Google Drive：长按上传，边录边传。固件、真实的 esp32/src/drive.cpp、假的 Google（上面）连在一起跑。"""
+    KEYS_FILE = "system/google-drive.json"
+    PART = 524288  # 录制时每段这么大，见 drive.h
+    UP = "h n n n n n n n o "  # 长按文件 → 上传到 Google Drive
+    test_share_menus = test_share_inside = test_share_edit = test_share_card = test_share_disk = test_share_failures = test_share_record = None
+
+    def up(self, script, files, keys=None, google={}, **env):
+        """files 放在卡上。返回 (截图, 服务器)。"""
+        keys = Google.KEYS if keys is None else keys
+        make_image(files | ({self.KEYS_FILE: keys if isinstance(keys, bytes) else json.dumps(keys).encode()} if keys else {}), self.img)
+        g = Google(**google)
+        try:
+            s = self.go(script, FW_GOOGLE=str(g.server_address[1]), **env)
+        finally:
+            g.shutdown()
+            g.server_close()
+        self.assertEqual(g.bad, [])
+        for secret in (*Google.KEYS.values(), "ya29"):  # 凭证不能出现在屏幕和记录里
+            self.assertNotIn(secret, self.out)
+        return s, g
+
+    def test_small(self):
+        """5 MB 以内一次发完：名字里有特殊字符，空文件，正好 5 MB，最外层和指定的文件夹。"""
+        for name, data, folder in (("中文 'a&b.txt", b"hello\r\n--x--\r\n", None), ("空.bin", b"", "folder-1"), ("图.JPG", random.Random(1).randbytes(5 << 20), "folder-1")):
+            with self.subTest(name):
+                s, g = self.up(SD + "n " + self.UP + "t:已上传 s:done b s:back", {name: data}, Google.KEYS | ({"folderId": folder} if folder else {}))
+                kind = {"txt": "text/plain", "bin": "application/octet-stream", "JPG": "image/jpeg"}[name[-3:]]
+                self.assertEqual(g.files, [(name, [folder] if folder else None, kind, data)])
+                self.assertEqual([x[:2] for x in g.log], [("multipart", "POST")])
+                self.assertIn(f"{name}{len(data)} 字节", s["done"].replace("|", ""))
+                self.assertIn(f"|{name}|", s["back"])
+
+    def test_big(self):
+        """大于 5 MB 分段：各种中断都从断开的地方接着传，内容一字节不差，只留下一个文件。"""
+        data = random.Random(2).randbytes((11 << 20) + 12345)
+        go   = SD + "n " + self.UP + "t:已上传 s:done"
+        for faults, extra in (({}, 0), ({2: ("cut", 3000000)}, 2), ({2: ("cut", 1000)}, 2), ({2: ("keep", 1 << 20)}, 1), ({3: ("status", 503)}, 2),
+                              ({3: ("expire", 0)}, 2), ({2: ("lost", 0)}, 1), ({4: ("lost", 0)}, 1),
+                              ({2: ("cut", 300000), 3: ("status", 500), 4: ("cut", 0), 5: ("keep", 0), 6: ("status", 429)}, None)):
+            with self.subTest(faults):
+                s, g = self.up(go, {"a.bin": data}, google={"faults": faults})
+                self.assertEqual(len(g.files), 1)
+                self.assertEqual(g.files[0][3], data)
+                if extra is not None and not (extra == 1 and faults.get(4)):
+                    self.assertLessEqual(len(g.log), 4 + extra)
+        self.up(go, {"a.bin": data}, google={"life": 30})  # 令牌总是快过期：每步都换新的
+
+    def test_retry(self):
+        """网络不稳：换令牌、开始上传、发小文件时断开，都会再试；没等到答复的不重发，免得多出一份。"""
+        small, big = {"a.txt": b"abc"*1000000}, {"a.txt": b"1"*6000000}  # 要比网络缓冲大得多，否则断开前已全部发出
+        go = SD + "n " + self.UP + "t:已上传 s:done"
+        for files, google in ((small, {"token_cuts": 4}), (small, {"faults": {1: ("cut", 20000), 2: ("cut", 0), 3: ("cut", 700000)}}),
+                              (big, {"token_cuts": 2, "faults": {1: ("cut", 0), 2: ("status", 503)}})):
+            s, g = self.up(go, files, google=google)
+            self.assertEqual([f[3] for f in g.files], [files["a.txt"]])
+        s, g = self.up(SD + "n " + self.UP + "t:答复 s:why", small, google={"faults": {1: ("lost", 0)}})
+        self.assertIn("请先看 Drive", s["why"].replace("|", ""))
+        self.assertEqual(len(g.files), 1)
+        for cuts in ({"token_cuts": 99}, {"faults": {k: ("cut", 0) for k in range(1, 99)}}):  # 等着再试时按 K0
+            s, g = self.up(SD + "n " + self.UP + "s:x "*300 + "b t:已停止 s:why", small, google=cuts)
+            self.assertEqual(g.files, [])
+        s, g = self.up(self.REC + "n n n o " + "s:x "*300 + "b t:开始录制 s:page", {"x": b""}, google={"token_cuts": 99})
+        self.assertIn("|录到|Google Drive|", s["page"])
+        s, g = self.up(self.REC + "n n n o t:已上传 s:done", {"x": b""}, google={"token_cuts": 3, "faults": {1: ("cut", 0), 2: ("cut", 0)}})
+        self.assertEqual([f[3] for f in g.files], [self.text(8000000)])
+
+    def test_sources(self):
+        """局域网里的和 USB 盘上的文件；USB 传输出错时重发。"""
+        data = random.Random(3).randbytes(6000000)
+        self.fill({"n.bin": data})
+        s, g = self.up(self.NET + self.UP + "t:已上传 s:done", {"x": b""})
+        self.assertEqual(g.files[0][3], data)
+        make_image({"u.bin": data}, self.disk)
+        for env in ({}, {"FW_DISK_ERRORS": "50", "FW_ESP_ERRORS": "50"}):
+            s, g = self.up("n o n n o " + self.UP + "t:已上传 s:done b s:back", {"x": b""}, FW_DISK=self.disk, **env)
+            self.assertEqual(g.files[0][3], data)
+            self.assertIn("|u.bin|", s["back"])
+
+    def test_refused(self):
+        """说明原因，不留下文件。"""
+        bad = lambda status, error: {"token_error": (status, {"error": error, "error_description": "secret detail"})}
+        big = {"a.txt": b"1"*6000000}
+        for files, keys, google, why in (
+                ({}, {}, {}, "读不到凭证"), ({}, {"clientId": "a", "clientSecret": "b"}, {}, "读不到凭证"), ({}, b"{ not json", {}, "读不到凭证"),
+                ({}, None, bad(400, "invalid_grant"), "refreshToken 已失效"), ({}, None, bad(401, "invalid_client"), "clientId 或 clientSecret 不对"),
+                ({}, None, bad(400, "unsupported"), "没有接受：unsupported"),
+                ({}, Google.KEYS | {"folderId": "other"}, {}, "找不到 folderId"), (big, Google.KEYS | {"folderId": "other"}, {}, "找不到 folderId"),
+                ({}, None, {"quota": 1}, "空间不够"), (big, None, {"quota": 5500000}, "空间不够"),
+                ({}, None, {"faults": {1: ("status", 500)}}, "没有接受：status 500"), ({"a.txt": b"1"*3000000}, None, {"faults": {k: ("cut", 10) for k in range(1, 99)}}, "连不上 Google"), ({}, None, {"token_cuts": 99}, "连不上 Google"),
+                (big, None, {"faults": {k: ("status", 404) for k in range(2, 9)}}, "没有接受：status 404"),
+                (big, None, {"faults": {k: ("cut", 0) for k in range(2, 99)}}, "连不上 Google")):
+            with self.subTest(why=why, google=google):
+                row = "" if keys == {} else "n "
+                s, g = self.up(SD + row + self.UP + "t:K0：返回 s:x " + "s:why "*3, {"a.txt": b"abc"} | files, keys, google)
+                self.assertIn(why.replace(" ", ""), s["why"].replace("|", "").replace(" ", ""))
+                self.assertNotIn("secret detail", self.out)
+                self.assertEqual(g.files, [])
+        s, g = self.up(SD + "n " + self.UP + "t:不一致 s:why", {"a.txt": b"abc"}, google={"corrupt": True})
+        self.assertIn("删掉它重新上传", s["why"].replace("|", ""))
+        write(self.esp, esp_merged(300000, 1, b"icepi-agent 6 2.0.0\0").ljust(ESP_SIZE, b"\xff"))
+        s, g = self.up(SD + "n " + self.UP + "s:old", {"a.txt": b"abc"})
+        self.assertIn("没有应答或太旧", s["old"].replace("|", ""))
+        s, g = self.up(TestRecord.ENTER + "o s:addr n o s:old", {"a.txt": b"abc"})
+        self.assertIn("要更新配套程序", s["addr"])
+        self.assertIn("没有应答或太旧", s["old"].replace("|", ""))
+
+    def test_stop(self):
+        """按 K0：停下，Drive 里什么都没有；拔掉 ESP32-S3：说明原因。"""
+        big = {"a.bin": b"1"*12000000}
+        for faults in ({}, {2: ("cut", 0), 3: ("cut", 0), 4: ("cut", 0)}):
+            s, g = self.up(SD + "n " + self.UP + "s:x "*300 + "b t:已停止 s:why", big, google={"faults": faults})
+            self.assertEqual(g.files, [])
+        s, g = self.up(SD + "n " + self.UP + "s:x "*300 + "u t:没有应答 s:why", big)
+        self.assertEqual(g.files, [])
+
+    REC = TestRecord.ENTER + "o n o "  # 录制 → 录到 → Google Drive
+
+    def test_record(self):
+        """边录边传：总长事先不知道，按 K0 提前停也完整。"""
+        s, g = self.up(self.REC + "s:page n o o o n o s:same n o t:已上传 s:done b s:end", {"x": b""}, Google.KEYS | {"folderId": "folder-1"})
+        self.assertIn("|录到|Google Drive|", s["page"])
+        self.assertIn("|读回校验|MD5|", s["same"])
+        self.assertEqual(g.files, [("rom250-0001.txt", ["folder-1"], "text/plain", self.text(1000000))])
+        self.assertIn("Google Drive/rom250-0001.txt999996 字节", s["done"].replace("|", ""))
+        self.assertEqual(re.findall(r"^PATHS (\w+)", self.out, re.M)[-1], "00")
+        for env, google in (({}, {}), ({"FW_RING": "1048576"}, {"faults": {3: ("cut", 200000), 9: ("lost", 0)}})):
+            s, g = self.up(self.REC + "n n n o t:已上传 s:done", {"x": b""}, google=google, **env)
+            self.assertEqual([f[3] for f in g.files], [self.text(8000000)])
+        s, g = self.up(self.REC + "n n n o " + "s:x "*60 + "b t:已上传 s:done", {"x": b""}, FW_SLOW="1", FW_RING="1048576")
+        got = g.files[0][3]
+        self.assertTrue(1000 < len(got) < 7000000, len(got))
+        self.assertEqual(got, self.text(len(got)))
+        s, g = self.up(self.REC + "n n n o t:已上传 s:done", {"x": b""})
+        self.assertEqual((len(g.log), g.links), (2 + 8000000 // self.PART, 2))                   # 换令牌一条连接；开始上传和 16 段共用一条
+        for google in ({"hang_up": True}, {"faults": {5: ("lost", 0), 9: ("status", 500), 12: ("expire", 0)}}):
+            s, g = self.up(self.REC + "n n n o t:已上传 s:done", {"x": b""}, google=google)
+            self.assertEqual([f[3] for f in g.files], [self.text(8000000)])
+        s, g = self.up(self.REC + "n n n o t:连不上 s:why b s:end", {"x": b""}, google={"faults": {k: ("cut", 0) for k in range(1, 99)}})
+        self.assertEqual(g.files, [])
+
+    def test_record_stop(self):
+        """按 K0 很快停下：之后再传的不超过一段多一点，屏幕上说明正在保存。"""
+        s, g = self.up(self.REC + "n n n o t:2. s:before b t:已上传 s:done", {"x": b""})
+        got = g.files[0][3]
+        self.assertEqual(got, self.text(len(got)))
+        self.assertLess(len(got), 3100000 + 2*self.PART)
+        self.assertIn(f"{len(got)} 字节", s["done"])
+        s, g = self.up(self.REC + "n n n o t:524 b t:正在保存 s:saving t:已上传 s:done", {"x": b""}, google={"faults": {k: ("cut", 0) for k in range(3, 7)}})
+        got = g.files[0][3]
+        self.assertEqual(got, self.text(len(got)))
+        self.assertLessEqual(len(got), 2*self.PART + 4096)  # 断着网时按的：只有正在传的和提前录的
+        self.assertNotIn("K0", s["saving"])
+
+    def test_all_languages(self):
+        for i in range(1, 14):
+            with self.subTest(i):
+                if os.path.exists(self.flash):
+                    os.remove(self.flash)
+                self.go("o o " + "n "*i + "o b")
+                s, one = {}, {"a.txt": b"abc"}
+                def go(script, files=one, keys=None, **google):
+                    s.update(self.up(script, files, keys, google)[0])
+                    self.assertEqual(re.findall(r"^(?:CLIP|ERROR).*", self.out, re.M), [])
+                go(SD + "n h s:ga n n n n n n n o " + "s:gb "*400)
+                go(SD + self.UP + "s:gx "*200 + "s:gc", keys={})
+                for k, error in (("gd", "invalid_grant"), ("ge", "invalid_client"), ("gf", "other")):
+                    go(SD + "n " + self.UP + f"s:{k} "*300, token_error=(400, {"error": error}))
+                go(SD + "n " + self.UP + "s:gg "*400, keys=Google.KEYS | {"folderId": "x"})
+                go(SD + "n " + self.UP + "s:gh "*400, quota=1)
+                go(SD + "n " + self.UP + "s:gi "*1500, faults={k: ("cut", 0) for k in range(1, 99)})
+                go(SD + "n " + self.UP + "s:gn "*400, faults={1: ("lost", 0)})
+                go(SD + "n " + self.UP + "s:gj "*400, corrupt=True)
+                go(TestRecord.ENTER + "o s:gk n o s:gl n n n o " + "s:gm "*40)
+                for n in s:
+                    if i > 2:
+                        self.assertFalse(re.search("[\u4e00-\u9fff]", s[n]), (n, s[n]))
+                    os.replace(os.path.join(OUT, n + ".ppm"), os.path.join(OUT, "lang", f"drive{i}_{n}.ppm"))
 
 
 class TestOTA(FirmwareCase):

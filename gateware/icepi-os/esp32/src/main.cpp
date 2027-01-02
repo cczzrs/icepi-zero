@@ -1,7 +1,7 @@
 /* ESP32-S3 配套程序：经自带的 USB 串口接受 ICEPi OS 的命令，控制 Wi-Fi 和引脚。
  *
  * 命令一行一条，以 @ 开头；应答也以 @ 开头，最后一行是 @ok 或 @err <原因>。文字用十六进制传，避免空格和中文出错。
- *   @id                      @id icepi-agent 5 <发布版本>
+ *   @id                      @id icepi-agent 7 <发布版本>
  *   @wifi                    @wifi <已连接 0/1> <IP> <信号 dBm> <名称>
  *   @scan                    每个网络一行：@ap <信号 dBm> <要密码 0/1> <名称>
  *   @join <名称> <密码>      开始连接，立即返回；名称和密码存在 ESP32 里，上电自动重连
@@ -13,9 +13,28 @@
  *   @time                    @time <Unix 时间>，还没从网上取到时是 0
  *   @hosts                   @hosts <已连接 0/1> <IP>，接着每个有文件共享（SMB）的主机一行：@host <IP> <名称>
  *                            立即返回已经找到的，并在后台接着找
- *   @ls <IP> <路径>          路径是 共享名/目录/…，空的列出共享名。每项一行：
+ *   @ls <IP> <路径> [<0/1> <跳过几项>]   路径是 共享名/目录/…，空的列出共享名。1：隐藏的也列。每项一行：
  *                            @entry <目录 0/1> <只读 0/1> <字节数> <修改时间> <名称>
- *   @read <IP> <路径> <最多几字节>   读共享里的文件，应答格式同 @get，也能中途停下
+ *   @read <IP> <路径> <最多几字节> [<从第几字节起>]   读共享里的文件，应答格式同 @get，也能中途停下
+ * 改动共享里的内容，出错的原因见 smb.h：
+ *   @stat <IP> <路径>        @stat <目录 0/1> <只读 0/1> <字节数>
+ *   @free <IP> <路径>        @free <剩余字节数>
+ *   @mkdir <IP> <路径>
+ *   @del <IP> <路径>         删除文件或空目录
+ *   @move <IP> <从> <到> <0/1>   在同一个共享里改名或移动。1：换掉同名的文件
+ *   @put <IP> <路径>         开始写一个文件，已有的清空重写；接着用若干次 @data，最后 @close
+ *   @data <字节数>           后面的这些字节（最多 16384）写进文件，写好后答 @ok
+ *   @close                   让对方真正存下，再关上
+ *   @drop                    不写了，关上
+ *   @crc <IP> <路径>         把文件读一遍：@crc <字节数> <CRC-32>。中间不时有 @at <已读字节数>，也能中途停下
+ * 上传到 Google Drive，出错的原因见 drive.h：
+ *   @auth <clientId> <clientSecret> <refreshToken>   换临时的令牌。都只放在内存里
+ *   @upload <名称> <文件夹编号> <字节数>   一次发完的上传（5 MB 以内）；接着用 @body，最后 @finish
+ *   @session <名称> <文件夹编号>   开始分段上传
+ *   @chunk <从第几字节起> <字节数> <总长，不知道时是 *>   发一段，接着同上。0 字节：只问收到了哪里
+ *   @body <字节数>           后面的这些字节是文件内容，边收边发，全部发出后答 @ok。半秒没收到就算不传了
+ *   @finish                  @file <字节数> <MD5>：整个文件都收下了；@at <下一段从第几字节起>：还没完
+ *   @cancel                  不传了
  *   @parts                   ESP32-S3 自己的 Flash 分区，格式同上
  *   @serve sta               在已连上的 Wi-Fi 里开网页，@serve <IP>。同一网络里的设备都能打开
  *   @serve ap <名称> <密码>  自己开热点（WPA2）再开网页，应答同上；原来连着的 Wi-Fi 不断
@@ -33,6 +52,7 @@
 #include <hal/usb_serial_jtag_ll.h>
 #include <mdns.h>
 
+#include "drive.h"
 #include "serve.h"
 #include "smb.h"
 
@@ -273,22 +293,49 @@ static void hosts(void)
 		usb.printf("@host %s %s\n", IPAddress(found[i].ip).toString().c_str(), hex(found[i].name).c_str());
 }
 
-static bool ls(const String &ip, const String &path)
+static bool result(const char *error)
 {
-	static int left;
-	left              = 513; /* ICEPi OS 最多列 512 项，多一项让它知道没列完 */
-	const char *error = smb_list(ip.c_str(), path.c_str(), [](const smb_entry &e) {
-		say_entry(e);
-		return --left > 0;
-	});
 	reason = error ? error : "";
 	return !error;
 }
 
-static bool read_shared(const String &ip, const String &path, uint32_t limit)
+static bool ls(const String &ip, const String &path, bool all, int from)
+{
+	static int left, skip;
+	left = 513; /* ICEPi OS 一次最多列 512 项，多一项让它知道没列完 */
+	skip = from;
+	return result(smb_list(ip.c_str(), path.c_str(), all, [](const smb_entry &e) {
+		if (skip-- > 0)
+			return true;
+		say_entry(e);
+		return --left > 0;
+	}));
+}
+
+/* 把文件读一遍，算出 CRC */
+static bool check_shared(const String &ip, const String &path)
+{
+	static uint32_t crc, done, told;
+	crc = done = told = 0;
+	const char *error = smb_read(
+		ip.c_str(), path.c_str(), 0, 0xFFFFFFFF, [](uint32_t) { return true; },
+		[](const uint8_t *p, uint32_t n) {
+			uint8_t stop[64];
+			crc = smb_crc(crc, p, n);
+			done += n;
+			if (done - told >= 65536)
+				usb.printf("@at %u\n", (unsigned)(told = done));
+			return !usb.read(stop);
+		});
+	if (!error)
+		usb.printf("@crc %u %08x\n", (unsigned)done, (unsigned)crc);
+	return result(error);
+}
+
+static bool read_shared(const String &ip, const String &path, uint32_t limit, uint64_t offset)
 {
 	const char *error = smb_read(
-		ip.c_str(), path.c_str(), limit,
+		ip.c_str(), path.c_str(), offset, limit,
 		[](uint32_t size) {
 			usb.printf("@size %u\n", (unsigned)size);
 			usb.timeout = 5000; /* 主机解码图像时会停一会儿 */
@@ -299,13 +346,46 @@ static bool read_shared(const String &ip, const String &path, uint32_t limit)
 			return usb.write(p, n) == n && !usb.read(stop);
 		});
 	usb.timeout = 200;
-	reason      = error ? error : "";
-	return !error;
+	return result(error);
 }
 
-/* 正在从 USB 收、要发给浏览器的一批，见 @feed */
-static uint8_t feed[4096];
+/* 正在从 USB 收的一批：要发给浏览器的（@feed），或要写进共享的（@data） */
+static uint8_t *const feed = drive_block[0];
 static int     feed_size, feed_left;
+static char    feed_to; /* 命令的第一个字母 */
+static_assert(DRIVE_BLOCK >= SMB_BLOCK, "feed 的大小");
+
+/* 从 USB 收 n 字节，同时往 Google 发 */
+static const char *body(uint32_t n)
+{
+	const uint8_t *extra = nullptr; /* 收上一块时，最后一个包里多出来的 have 字节 */
+	int            have  = 0;
+
+	while (n) {
+		uint8_t *p    = drive_buffer();
+		int      want = min(n, (uint32_t)DRIVE_BLOCK);
+		uint32_t t0   = millis();
+
+		if (have)
+			memcpy(p, extra, have);
+		while (have < want) {
+			int k = usb.read(p + have);
+			have += k;
+			if (k)
+				t0 = millis();
+			else if (millis() - t0 > 500) {
+				drive_flush();
+				drive_drop();
+				return "stopped";
+			}
+		}
+		have -= want;
+		extra = p + want;
+		n -= want;
+		drive_push(want);
+	}
+	return drive_flush();
+}
 
 static int echo_left; /* 还要原样送回的字节数 */
 
@@ -314,7 +394,7 @@ static bool run(const String &line)
 	String cmd = word(line, 0);
 
 	if (cmd == "id") {
-		usb.println("@id icepi-agent 5 " OS_VERSION);
+		usb.println("@id icepi-agent 7 " OS_VERSION);
 	} else if (cmd == "wifi") {
 		bool on = WiFi.status() == WL_CONNECTED;
 		usb.printf("@wifi %d %s %d %s\n", on, WiFi.localIP().toString().c_str(), on ? WiFi.RSSI() : 0,
@@ -349,9 +429,35 @@ static bool run(const String &line)
 	} else if (cmd == "hosts") {
 		hosts();
 	} else if (cmd == "ls") {
-		return ls(word(line, 1), unhex(word(line, 2)));
+		return ls(word(line, 1), unhex(word(line, 2)), word(line, 3) == "1", word(line, 4).toInt());
 	} else if (cmd == "read") {
-		return read_shared(word(line, 1), unhex(word(line, 2)), word(line, 3).toInt());
+		return read_shared(word(line, 1), unhex(word(line, 2)), strtoul(word(line, 3).c_str(), nullptr, 10),
+		                   strtoull(word(line, 4).c_str(), nullptr, 10));
+	} else if (cmd == "crc") {
+		return check_shared(word(line, 1), unhex(word(line, 2)));
+	} else if (cmd == "stat") {
+		smb_entry   e;
+		const char *error = smb_stat(word(line, 1).c_str(), unhex(word(line, 2)).c_str(), e);
+		if (!error)
+			usb.printf("@stat %d %d %llu\n", e.dir, e.readonly, e.size);
+		return result(error);
+	} else if (cmd == "free") {
+		uint64_t    bytes;
+		const char *error = smb_free(word(line, 1).c_str(), unhex(word(line, 2)).c_str(), bytes);
+		if (!error)
+			usb.printf("@free %llu\n", bytes);
+		return result(error);
+	} else if (cmd == "mkdir") {
+		return result(smb_mkdir(word(line, 1).c_str(), unhex(word(line, 2)).c_str()));
+	} else if (cmd == "del") {
+		return result(smb_remove(word(line, 1).c_str(), unhex(word(line, 2)).c_str()));
+	} else if (cmd == "move") {
+		return result(smb_move(word(line, 1).c_str(), unhex(word(line, 2)).c_str(), unhex(word(line, 3)).c_str(),
+		                       word(line, 4) == "1"));
+	} else if (cmd == "put") {
+		return result(smb_create(word(line, 1).c_str(), unhex(word(line, 2)).c_str()));
+	} else if (cmd == "close" || cmd == "drop") {
+		return result(smb_close(cmd == "close"));
 	} else if (cmd == "parts") {
 		parts();
 	} else if (cmd == "serve") {
@@ -363,9 +469,31 @@ static bool run(const String &line)
 		usb.printf("@serve %s\n", ip.c_str());
 	} else if (cmd == "client") {
 		usb.printf("@client %d\n", serve_client());
-	} else if (cmd == "feed") {
+	} else if (cmd == "auth") {
+		return result(drive_auth(unhex(word(line, 1)), unhex(word(line, 2)), unhex(word(line, 3))));
+	} else if (cmd == "upload") {
+		return result(drive_upload(unhex(word(line, 1)), unhex(word(line, 2)), strtoul(word(line, 3).c_str(), nullptr, 10)));
+	} else if (cmd == "session") {
+		return result(drive_session(unhex(word(line, 1)), unhex(word(line, 2))));
+	} else if (cmd == "chunk") {
+		return result(drive_chunk(strtoul(word(line, 1).c_str(), nullptr, 10), strtoul(word(line, 2).c_str(), nullptr, 10),
+		                          word(line, 3)));
+	} else if (cmd == "body") {
+		return result(body(strtoul(word(line, 1).c_str(), nullptr, 10)));
+	} else if (cmd == "finish") {
+		drive_reply r;
+		const char *error = drive_finish(r);
+		if (!error && r.done)
+			usb.printf("@file %s %s\n", r.size.c_str(), r.md5.length() ? r.md5.c_str() : "-");
+		else if (!error)
+			usb.printf("@at %u\n", (unsigned)r.next);
+		return result(error);
+	} else if (cmd == "cancel") {
+		drive_drop();
+	} else if (cmd == "feed" || cmd == "data") {
+		feed_to   = cmd[0];
 		feed_size = word(line, 1).toInt();
-		if (feed_size < 1 || feed_size > (int)sizeof(feed)) {
+		if (feed_size < 1 || feed_size > (feed_to == 'f' ? 4096 : SMB_BLOCK)) {
 			reason = "size";
 			return false;
 		}
@@ -380,6 +508,21 @@ static bool run(const String &line)
 		return false;
 	}
 	return true;
+}
+
+/* 发射功率开到最大（20 dBm）时信号失真，只能用低速发。在 XIAO ESP32S3 上实测，信号 −54 dBm：
+ * 20 dBm 约 220 KB/s，13 dBm 约 540 KB/s。离得远、信号弱时仍用最大的 */
+static void set_power(void)
+{
+	static uint32_t     checked;
+	static wifi_power_t now;
+
+	if (millis() - checked < 2000 || WiFi.status() != WL_CONNECTED)
+		return;
+	checked           = millis();
+	wifi_power_t want = WiFi.RSSI() > -67 ? WIFI_POWER_13dBm : WIFI_POWER_19_5dBm;
+	if (want != now && WiFi.setTxPower(want))
+		now = want;
 }
 
 void setup()
@@ -400,6 +543,7 @@ void loop()
 	if (!n)
 		delay(echo_left || feed_left ? 0 : 1);
 	serve_poll();
+	set_power();
 	if (now())
 		updated();
 	while (i < n) {
@@ -418,7 +562,10 @@ void loop()
 			i += k;
 			feed_left -= k;
 			if (!feed_left) {
-				usb.println(serve_send(feed, feed_size) ? "@ok" : "@err closed");
+				const char *error = feed_to == 'd'                ? smb_write(feed, feed_size)
+				                    : serve_send(feed, feed_size) ? nullptr
+				                                                  : "closed";
+				usb.println(error ? String("@err ") + error : String("@ok"));
 			}
 			continue;
 		}
@@ -426,7 +573,7 @@ void loop()
 		if (c == '\r')
 			continue;
 		if (c != '\n') {
-			if (line.length() < 1200)
+			if (line.length() < 2400) /* @move 有两个路径 */
 				line += c;
 			continue;
 		}

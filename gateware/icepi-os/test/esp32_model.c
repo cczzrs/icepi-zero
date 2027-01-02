@@ -1,10 +1,12 @@
 /* 接在 2 号 USB 口上的 ESP32-S3：USB 设备、芯片自带的下载程序、配套程序。
  *
  * 环境变量 FW_ESP=文件：接上设备，文件是它的 1 MB Flash（结束时写回）；
- *   Flash 里有 "icepi-agent 5 1.0.0" 这样的字样时，正常启动后运行配套程序，否则不应答。
+ *   Flash 里有 "icepi-agent 7 1.0.0" 这样的字样时，正常启动后运行配套程序，否则不应答。
  * FW_RELEASE=目录：@get 从这里取文件，代替 GitHub；FW_RELEASE_CUT=N 每个文件发到第 N 字节就断。
- * FW_NET=目录：局域网里的共享主机，第一级是 IP，下面是共享名；名为 denied 的共享要密码。FW_TIME：@time 的应答。
+ * FW_NET=目录：局域网里的共享主机，第一级是 IP，下面是共享名；名为 denied 的共享要密码。
+ *   FW_NET_RO=1：不让写；FW_NET_FULL=N：再写 N 字节就满。脚本里的 e 让下一批写进去的错一位。FW_TIME：@time 的应答。
  * FW_HTTP=端口：@serve 用真实的 esp32/src/serve.cpp 在本机开网页（见 test/arduino）。
+ * FW_GOOGLE=端口：上传到 Google Drive 用真实的 esp32/src/drive.cpp，连到本机这个端口上的假服务器。
  * FW_ESP_ID=vid:pid 换成别的 USB 设备；FW_ESP_ERRORS=N 每 N 次传输出一次错。
  * FW_USB1=full 或 low：1 号口上另有一个全速或低速设备。脚本里的 U 插上或拔掉它。
  * FW_DISK=文件：1 号口上是移动硬盘，见 disk_model.c。
@@ -18,6 +20,7 @@
 
 #include "esp32.h"
 #include "hal.h"
+#include "usb.h"
 
 #define SIZE (1 << 20)
 
@@ -31,7 +34,7 @@ static bool    present, configured, sof, rom, agent, want_rom, toggle_in, toggle
 static int     address, next_address, transfers, errors;
 static unsigned vid = 0x303A, pid = 0x1001;
 
-static uint8_t tx[3 << 20]; /* 等主机取走的串口数据 */
+static uint8_t tx[6 << 20]; /* 等主机取走的串口数据 */
 static int     tx_len, tx_pos;
 static uint8_t ctl[256]; /* 控制传输要回的数据 */
 static int     ctl_len, ctl_pos;
@@ -282,14 +285,21 @@ static void rom_byte(uint8_t c)
 
 /* ---------------------------------------------------------------- 配套程序 */
 
-static char line[1200], wifi_name[80], pin_mode[49];
+static char line[2400], wifi_name[80], pin_mode[49];
 static int  line_len, echo_left;
 
 extern const char *glue_start(const char *kind, const char *name, const char *pass, char ip[16]);
 extern void        glue_stop(void), glue_poll(void), glue_done(void);
 extern bool        glue_client(void), glue_send(const uint8_t *p, int n);
-static uint8_t     feed[4096];
+static uint8_t     feed[16384];
 static int         feed_size, feed_left;
+static char        feed_to; /* 命令的第一个字母 */
+extern const char *glue_drive(char word[4][1400], char *say, int size), *glue_drive_flush(void);
+extern void     glue_drive_send(const uint8_t *p, int n);
+extern uint32_t model_ms(void);
+static uint32_t body_left, body_time; /* @body 还差多少，上次收到的时间 */
+static int      body_have;
+static FILE       *writing; /* @put 正在写的文件 */
 
 bool model_wifi_on(void) { return *wifi_name; }
 
@@ -320,18 +330,23 @@ static void say_hex(const char *head, const char *name)
 	say("%s %s", head, hex);
 }
 
-static bool list_net(const char *path, bool hosts)
+static bool list_net(const char *path, bool hosts, bool all, int skip)
 {
 	struct dirent *d;
 	char           text[1400], head[64];
 	struct stat    st;
+	int            left = 513;
 	DIR           *dir = opendir(path);
 
 	if (!dir)
 		return false;
 	while ((d = readdir(dir))) {
-		if (d->d_name[0] == '.')
+		if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..") || (d->d_name[0] == '.' && !all))
 			continue;
+		if (skip-- > 0)
+			continue;
+		if (!left--)
+			break;
 		snprintf(text, sizeof(text), "%s/%s", path, d->d_name);
 		stat(text, &st);
 		if (hosts)
@@ -345,6 +360,127 @@ static bool list_net(const char *path, bool hosts)
 	return true;
 }
 
+/* 取出命令 s 里的 IP 和十六进制路径，换成本机路径；*s 移到后面 */
+static void net_path(char **s, const char *ip, char *out)
+{
+	int n = snprintf(out, 1000, "%s/%s/", getenv("FW_NET") ? getenv("FW_NET") : "-", ip);
+
+	for (unsigned v; **s != ' ' && sscanf(*s, "%2x", &v) == 1; *s += **s == '-' ? 1 : 2)
+		out[n++] = v;
+	while (**s && **s != ' ')
+		++*s;
+	*s += **s == ' ';
+	out[n] = 0;
+}
+
+/* 改动共享的命令：名字 IP 路径 …。不是这类命令返回 false */
+static bool net_command(void)
+{
+	static char    path[3000], to[3000], other[3000];
+	static long    room = -1;
+	static uint8_t body[1 << 20];
+	char           name[16], ip[32], *s;
+	const char    *error = NULL;
+	int            used;
+	struct stat    st;
+	bool           ok;
+
+	if (!strcmp(line, "@close") || !strcmp(line, "@drop")) {
+		ok = writing;
+		if (writing)
+			fclose(writing);
+		writing = NULL;
+		say(ok || line[1] == 'd' ? "@ok" : "@err protocol");
+		return true;
+	}
+	if (sscanf(line, "@%15s %31s %n", name, ip, &used) != 2 || !strstr(" stat free mkdir del move put crc ", name))
+		return false;
+	if (room < 0)
+		room = getenv("FW_NET_FULL") ? atol(getenv("FW_NET_FULL")) : 1L << 40;
+	s = line + used;
+	net_path(&s, ip, path);
+	ok = !stat(path, &st);
+	if (!strstr(" stat free crc ", name) && (getenv("FW_NET_RO") || strstr(path, "denied")))
+		error = "denied";
+	else if (!strcmp(name, "free"))
+		say("@free %ld", room);
+	else if (!strcmp(name, "mkdir"))
+		error = ok ? "exists" : mkdir(path, 0777) ? "missing" : NULL;
+	else if (!strcmp(name, "put")) {
+		if (writing)
+			fail("上一个文件还没关");
+		error = (writing = fopen(path, "wb")) ? NULL : "missing";
+	} else if (!ok)
+		error = "missing";
+	else if (!strcmp(name, "stat"))
+		say("@stat %d %d %lld", S_ISDIR(st.st_mode), !(st.st_mode & 0200), S_ISDIR(st.st_mode) ? 0LL : (long long)st.st_size);
+	else if (!strcmp(name, "del"))
+		error = !(st.st_mode & 0200) ? "denied" : remove(path) ? "protocol" : NULL;
+	else if (!strcmp(name, "move")) {
+		net_path(&s, ip, to);
+		snprintf(other, sizeof(other), "%s", to);
+		if (!stat(to, &st) && *s != '1')
+			error = "exists";
+		else if (rename(path, other))
+			error = "protocol";
+	} else { /* crc */
+		FILE    *f    = fopen(path, "rb");
+		uint32_t sum  = 0, done = 0;
+		for (int n; (n = fread(body, 1, 65536, f)) > 0;) {
+			sum = crc32(sum, body, n);
+			say("@at %u", done += n);
+		}
+		fclose(f);
+		say("@crc %u %08x", done, sum);
+	}
+	if (error)
+		say("@err %s", error);
+	else
+		say("@ok");
+	return true;
+}
+
+/* @data 收完的一批 */
+static const char *net_data(void)
+{
+	static long room = -1;
+
+	if (room < 0)
+		room = getenv("FW_NET_FULL") ? atol(getenv("FW_NET_FULL")) : 1L << 40;
+	if (!writing)
+		return "protocol";
+	if ((room -= feed_size) < 0)
+		return "full";
+	if (corrupt)
+		feed[0] ^= 1;
+	corrupt = false;
+	fwrite(feed, 1, feed_size, writing);
+	return NULL;
+}
+
+static bool drive_command(void)
+{
+	static char word[4][1400], hex[4][1400];
+	char        text[128];
+	const char *error;
+	int         n;
+
+	memset(hex, 0, sizeof(hex));
+	n = sscanf(line, "@%1399s %1399s %1399s %1399s", hex[0], hex[1], hex[2], hex[3]);
+	for (int i = 0; i < 4; i++)
+		if (i && i < n && (!strcmp(hex[0], "auth") || (i < 3 && (!strcmp(hex[0], "upload") || !strcmp(hex[0], "session")))))
+			unhex(hex[i], word[i]);
+		else
+			strcpy(word[i], hex[i]);
+	error = glue_drive(word, text, sizeof(text));
+	if (error && !strcmp(error, "?"))
+		return false;
+	if (*text)
+		say("%s", text);
+	say(error ? "@err %s" : "@ok", error);
+	return true;
+}
+
 static void agent_command(void)
 {
 	char name[80], pass[140], m;
@@ -354,8 +490,8 @@ static void agent_command(void)
 		say("@id %s", (char *)memmem(flash, SIZE, "icepi-agent", 11));
 	} else if (!strcmp(line, "@wifi")) {
 		say("some log output");
-		say("@wifi %d %s %d %s", *wifi_name != 0, *wifi_name ? "192.168.1.23" : "0.0.0.0", *wifi_name ? -48 : 0,
-		    *wifi_name ? wifi_name : "-");
+		bool on = *wifi_name || getenv("FW_NET");
+		say("@wifi %d %s %d %s", on, on ? "192.168.1.23" : "0.0.0.0", on ? -48 : 0, *wifi_name ? wifi_name : on ? "e5aeb6e9878c" : "-");
 	} else if (!strcmp(line, "@scan")) {
 		say("@ap -48 1 e5aeb6e9878c"); /* 家里 */
 		say("@ap -71 0 47756573742031"); /* Guest 1 */
@@ -367,23 +503,25 @@ static void agent_command(void)
 	} else if (!strcmp(line, "@hosts")) {
 		say("@hosts %d %s", *wifi_name != 0 || getenv("FW_NET"), "192.168.1.23");
 		if (getenv("FW_NET"))
-			list_net(getenv("FW_NET"), true);
+			list_net(getenv("FW_NET"), true, false, 0);
 	} else if (!strcmp(line, "@parts")) {
 		say("@entry 0 0 20480 0 6e7673"); /* nvs */
 		say("@entry 0 0 1310720 1798513773 61707030"); /* app0 */
 	} else if (!strncmp(line, "@ls ", 4)) {
-		char path[1400], *hex = strchr(line + 4, ' ');
-		int  n = snprintf(path, sizeof(path), "%s/%.*s/", getenv("FW_NET"), (int)(hex - line - 4), line + 4);
-		for (unsigned v; sscanf(++hex, "%2x", &v) == 1; hex++)
-			path[n++] = v;
-		path[n] = 0;
-		if (strstr(path, "denied") || !list_net(path, false)) {
+		char path[3000], ip[32], *s;
+		int  used, all = 0, skip = 0;
+		sscanf(line + 4, "%31s %n", ip, &used);
+		s = line + 4 + used;
+		net_path(&s, ip, path);
+		sscanf(s, "%d %d", &all, &skip);
+		if (strstr(path, "denied") || !list_net(path, false, all, skip)) {
 			say(strstr(path, "denied") ? "@err denied" : "@err connect");
 			return;
 		}
 	} else if (!strncmp(line, "@read ", 6)) { /* FW_NET_CUT=N：发到第 N 字节就断 */
-		static uint8_t body[1 << 20];
-		char           path[1400], *hex = strchr(line + 6, ' ');
+		static uint8_t body[(5 << 20) + 4096];
+		char           path[3000], *hex = strchr(line + 6, ' ');
+		unsigned long  limit, offset = 0;
 		int            n    = snprintf(path, sizeof(path), "%s/%.*s/", getenv("FW_NET"), (int)(hex - line - 6), line + 6);
 		FILE          *f;
 		for (unsigned v; *++hex != ' ' && sscanf(hex, "%2x", &v) == 1; hex++)
@@ -393,7 +531,9 @@ static void agent_command(void)
 			say("@err missing");
 			return;
 		}
-		n = fread(body, 1, strtoul(hex, NULL, 10) < sizeof(body) ? strtoul(hex, NULL, 10) : sizeof(body), f);
+		sscanf(hex, "%lu %lu", &limit, &offset);
+		fseek(f, offset, SEEK_SET);
+		n = fread(body, 1, limit < sizeof(body) - 4096 ? limit : sizeof(body) - 4096, f);
 		fclose(f);
 		printf("READ %d\n", n);
 		say("@size %d", n);
@@ -426,10 +566,25 @@ static void agent_command(void)
 	} else if (!strcmp(line, "@client")) {
 		say("@client %d", glue_client());
 	} else if (sscanf(line, "@feed %d", &feed_size) == 1) {
-		if (feed_size < 1 || feed_size > (int)sizeof(feed))
+		if (feed_size < 1 || feed_size > 4096)
 			fail("@feed 的长度不对");
 		feed_left = feed_size;
+		feed_to   = 'f';
 		return; /* 收完才答 */
+	} else if (sscanf(line, "@data %d", &feed_size) == 1) {
+		if (feed_size < 1 || feed_size > (int)sizeof(feed))
+			fail("@data 的长度不对");
+		feed_left = feed_size;
+		feed_to   = line[1];
+		return;
+	} else if (sscanf(line, "@body %u", &body_left) == 1) {
+		body_time = model_ms();
+		body_have = 0;
+		return;
+	} else if (drive_command()) {
+		return;
+	} else if (net_command()) {
+		return;
 	} else if (!strcmp(line, "@done")) {
 		glue_done();
 	} else if (!strcmp(line, "@unserve")) {
@@ -475,12 +630,36 @@ static void agent_command(void)
 	say("@ok");
 }
 
+/* 半秒没收到内容，就当作不传了 */
+static void body_idle(void)
+{
+	if (body_left && model_ms() - body_time > 500) {
+		body_left = 0;
+		glue_drive_flush();
+		say("@err stopped");
+	}
+}
+
 static void model_byte(uint8_t c)
 {
-	if (feed_left) {
+	if (body_left) {
+		body_time         = model_ms();
+		feed[body_have++] = c;
+		body_left--;
+		if (body_have == sizeof(feed) || !body_left) {
+			glue_drive_send(feed, body_have);
+			body_have = 0;
+		}
+		if (!body_left) {
+			const char *error = glue_drive_flush();
+			say(error ? "@err %s" : "@ok", error);
+		}
+	} else if (feed_left) {
 		feed[feed_size - feed_left] = c;
-		if (!--feed_left)
-			say(glue_send(feed, feed_size) ? "@ok" : "@err closed");
+		if (!--feed_left) {
+			const char *error = feed_to == 'd' ? net_data() : glue_send(feed, feed_size) ? NULL : "closed";
+			say(error ? "@err %s" : "@ok", error);
+		}
 	} else if (echo_left) {
 		if (corrupt)
 			c ^= 1;
@@ -530,7 +709,7 @@ static void set_lines(int v)
 		rom      = want_rom;
 		attached = in_frame = false;
 		agent    = memmem(flash, SIZE, "icepi-agent", 11);
-		line_len = tx_len = tx_pos = echo_left = feed_left = 0;
+		line_len = tx_len = tx_pos = echo_left = feed_left = body_left = 0;
 		wifi_name[0]              = 0;
 		memset(pin_mode, 0, sizeof(pin_mode));
 		printf("ESP reset %s\n", rom ? "ROM" : "APP");
@@ -585,8 +764,19 @@ void hal_usb_ctrl(int which, bool s, bool reset)
 
 extern void hal_host_busy(void);
 
+static struct {
+	uint32_t       token, left, sent;
+	const uint8_t *p;
+	bool           data1, on, stop, failed;
+	int            errors;
+} sender; /* 独立的发送电路 */
+static bool sender_xfer;
+
 int hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68])
 {
+	if (sender.on && !sender_xfer)
+		fail("发送电路正在用 USB");
+	body_idle();
 	hal_host_busy();
 	if (getenv("FW_HTTP"))
 		glue_poll();
@@ -670,3 +860,47 @@ int hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68]
 	reply[0] = 0xD2;
 	return 1;
 }
+
+void hal_usb_send(uint32_t token, bool data1, const void *p, uint32_t n)
+{
+	if (sender.on || ((uintptr_t)p & 3) || !n)
+		fail("发送电路用得不对");
+	sender.token = token, sender.data1 = data1, sender.p = p, sender.left = n;
+	sender.sent = sender.errors = 0;
+	sender.on                   = true;
+	sender.stop = sender.failed = false;
+}
+
+/* 每看一次，它已经又发了一些 */
+bool hal_usb_sending(uint32_t *sent, bool *data1, bool *failed)
+{
+	uint8_t packet[68], reply[68];
+
+	sender_xfer = true;
+	for (int i = 0; i < 256 && sender.on; i++) {
+		int n = sender.left < 64 ? sender.left : 64, r;
+		if (!n || sender.stop) {
+			sender.on = false;
+			break;
+		}
+		data_packet(packet, sender.data1, sender.p, n);
+		r = hal_usb_xfer(sender.token, packet, n + 3, reply);
+		if (r == 1 && reply[0] == 0xD2) {
+			sender.p += n, sender.left -= n, sender.sent += n;
+			sender.data1  = !sender.data1;
+			sender.errors = 0;
+		} else if (r == 1 && reply[0] == 0x5A) {
+			sender.errors = 0;
+		} else if (++sender.errors == 3) {
+			sender.failed = true;
+			sender.on     = false;
+		}
+	}
+	sender_xfer = false;
+	*sent       = sender.sent;
+	*data1      = sender.data1;
+	*failed     = sender.failed;
+	return sender.on;
+}
+
+void hal_usb_send_stop(void) { sender.stop = true; }

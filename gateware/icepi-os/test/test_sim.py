@@ -23,12 +23,13 @@ SCRIPTS = {
     "menu":     "s:menu n s:menu1 p p s:menu3",
     "settings": "o n o n n o b s:after",
     "files":    test_fw.SD + "s:root n o o s:text b n o n n o n o s:deleted",
+    "hold":     test_fw.SD + "h s:menu b s:back o s:in",  # 长按弹出菜单；之后短按照旧
     "hardware": "n n o s:hw b p o o n o s:sdram",
     "image":    test_fw.SD + "o n o o i i s:image b s:back",
     "run":      "n n n o n o n o s:end",
     "monitor":  "p o !s:mon0 " + "!n "*13 + "!i !i !i !s:mon1 " + "!p "*13 + "!i !i !i !o s:stop !b s:back",
     # 打开引脚输出，再边录边存到 TF 卡，中途停下
-    "record":   "p o " + "!n "*5 + "!i !i !o !o !i !i !b " + "!n !i !i !o o n n n o " + "!i "*6 + "!b s:saved",
+    "record":   "p o " + "!n "*5 + "!i !i !o !o !i !i !b " + "!n !i !i !o o o n o o n n n o " + "!i "*6 + "!b s:saved",
 }
 
 
@@ -104,6 +105,11 @@ class TestSim(unittest.TestCase):
              open(os.path.join(RUN, "host", "sd.img"), "rb") as b:
             self.assertEqual(a.read(), b.read())  # 删除后整张卡一致
 
+    def test_hold(self):
+        self.check("hold")
+        for shot in ("menu", "back", "in"):
+            self.assertEqual(ppm("hold", shot), host_ppm(SCRIPTS["hold"], shot), shot)
+
     def test_image(self):
         self.check("image")
         for shot in ("image", "back"):
@@ -130,7 +136,7 @@ class TestSim(unittest.TestCase):
         names = [chr(i) for i in range(1, 128)] + re.findall(r"30'h\w+; // (\w+)", test_fw.read(os.path.join(test_fw.ROOT, "rom250", "rommon_ref.v")).decode())
         once  = "".join(names).encode()
         self.assertEqual(len(once), 1618)
-        r = subprocess.run([test_fw.EXE, "--cat", os.path.join(RUN, "record", "sd.img"), "/rom250/rom250-0001.txt"], capture_output=True, check=True)
+        r = subprocess.run([test_fw.EXE, "--cat", os.path.join(RUN, "record", "sd.img"), "/rom250-0001.txt"], capture_output=True, check=True)
         for what, got in (("TF 卡", r.stdout), ("引脚", test_fw.read(os.path.join(RUN, "record", "pins.bin")))):
             with self.subTest(what):
                 self.assertGreater(len(got), 20000)

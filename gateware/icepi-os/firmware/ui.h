@@ -40,8 +40,10 @@ typedef void (*ui_item_fn)(int i, char *left, char *right);
 struct ui_pos {
 	int  sel, first;
 	bool poll; /* 每隔 refresh_ms 返回一次 UI_REFRESH，给行数会变的列表用 */
+	bool hold; /* 长按返回 UI_HOLD，选中行在 sel；没有内容的列表也能长按 */
 };
 #define UI_REFRESH -2
+#define UI_HOLD    -3
 
 /* 返回选中的行号，按返回键得 -1。refresh_ms 不为 0 时定时重画 */
 int ui_list(const char *title, const char *hint, int count, ui_item_fn item, struct ui_pos *pos,
@@ -52,6 +54,9 @@ void ui_text(const char *title, const char *text); /* 可滚动的文本页 */
 bool ui_confirm(const char *title, const char *text);
 /* 用旋钮输入 ASCII 文字，改写 buf（size 含结尾的 0）。取消返回 false，buf 不变 */
 bool ui_input(const char *title, char *buf, int size);
+bool ui_input_at(const char *title, char *buf, int size, int cursor); /* 光标先停在第 cursor 个字节前 */
+#define UI_INPUT_MAX 1024 /* size 最大值 */
 void ui_progress(const char *title, const char *text, uint32_t done, uint32_t total);
+void ui_progress_stop(const char *title, const char *text, uint32_t done, uint32_t total); /* 底栏写着 K0 能停止 */
 
 #endif

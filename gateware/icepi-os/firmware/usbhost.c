@@ -13,7 +13,10 @@ enum { SETUP = 0x2D, OUT = 0xE1, IN = 0x69, DATA0 = 0xC3, DATA1 = 0x4B, ACK = 0x
 static int     port;
 static uint8_t address, ep0_packet;
 static bool    in_toggle, out_toggle; /* 端点 1 下一个数据包是 DATA1 */
-static int     disk = -1;             /* 正在用的 USB 盘在哪个口，没有时为 -1 */
+static int     disk = -1;             /* 打开的 USB 盘在哪个口，没有时为 -1 */
+static int     esp  = 1;              /* ESP32-S3 上次在哪个口 */
+
+static enum { NOBODY, ESP, DISK } user; /* 现在能和哪个设备通信 */
 
 static void delay(uint32_t ms)
 {
@@ -127,7 +130,7 @@ static int control(uint8_t type, uint8_t request, uint16_t value, uint16_t index
 /* 复位 port 口上的设备并设好地址。返回 VID << 16 | PID，失败返回 0；d 是设备描述符 */
 static uint32_t start(uint8_t d[18])
 {
-	disk = -1;
+	user = NOBODY;
 	hal_usb_ctrl(port, false, true);
 	delay(20);
 	hal_usb_ctrl(port, true, false);
@@ -192,12 +195,17 @@ uint32_t usb_open(void)
 	uint8_t  d[18];
 	uint32_t other = 0, id;
 
-	for (port = 0; port < 2; port++) {
+	if (user == DISK)
+		usb_disk_sync(); /* 盘的口要停下了 */
+	for (int i = 0; i < 2; i++) {
+		port = esp ^ i;
 		if (hal_usb_line(port) != 1)
 			continue;
 		id = start(d);
 		if (id == USB_ESP32S3 && control(0, 9, 1, 0, NULL, 0) == 0) {
 			in_toggle = out_toggle = false;
+			esp       = port;
+			user      = ESP;
 			return id;
 		}
 		if (id && id != USB_ESP32S3)
@@ -210,27 +218,49 @@ uint32_t usb_open(void)
 void usb_close(void)
 {
 	hal_usb_ctrl(port & 1, false, false);
+	user = NOBODY;
 }
 
 int usb_read(uint8_t buf[64])
 {
-	int n = receive(EP_DATA, &in_toggle, buf);
+	int n = user == DISK ? -1 : receive(EP_DATA, &in_toggle, buf);
 	return n == NO_DATA ? 0 : n;
+}
+
+bool usb_stream(const void *data, uint32_t n, uint32_t timeout_ms, bool (*go_on)(uint32_t sent))
+{
+	const uint8_t *p = data;
+	uint32_t       head = -(uintptr_t)p & 3, sent, last = 0, t0;
+	bool           failed, busy, stop = false;
+
+	if (user == DISK && usb_open() != USB_ESP32S3)
+		return false;
+	for (uint32_t k; n && (head || n <= 64); p += k, n -= k, head = 0) { /* 一个包就够的，和没对齐的开头 */
+		k = n <= 64 ? n : head;
+		if (!send(OUT, EP_DATA, out_toggle, p, k, timeout_ms))
+			return false;
+		out_toggle = !out_toggle;
+	}
+	if (!n)
+		return true;
+	hal_usb_send(token(OUT, EP_DATA), out_toggle, p, n);
+	t0 = hal_ms();
+	do {
+		busy = hal_usb_sending(&sent, &out_toggle, &failed);
+		if (sent != last)
+			t0 = hal_ms();
+		last = sent;
+		if (!stop && (hal_ms() - t0 >= timeout_ms || (go_on && !go_on(p - (const uint8_t *)data + sent)))) {
+			hal_usb_send_stop();
+			stop = true;
+		}
+	} while (busy);
+	return sent == n && !stop;
 }
 
 bool usb_write(const void *data, int n, uint32_t timeout_ms)
 {
-	const uint8_t *p = data;
-
-	while (n) {
-		int k = n < 64 ? n : 64;
-		if (!send(OUT, EP_DATA, out_toggle, p, k, timeout_ms))
-			return false;
-		out_toggle = !out_toggle;
-		p += k;
-		n -= k;
-	}
-	return true;
+	return usb_stream(data, n, timeout_ms, NULL);
 }
 
 bool usb_lines(bool dtr, bool rts)
@@ -341,21 +371,37 @@ static bool disk_ready(void)
 	return true;
 }
 
+static uint32_t disk_id, disk_size; /* 用来认出切换回来时还是同一张盘 */
+
+/* 512 字节的扇区数，读不了返回 0 */
+static uint32_t capacity(void)
+{
+	uint8_t  cap[8];
+	uint32_t last;
+
+	if (!scsi((uint8_t[10]){0x25}, 10, cap, 8) || cap[4] || cap[5] || cap[6] != 2 || cap[7])
+		return 0;
+	last = (uint32_t)cap[0] << 24 | cap[1] << 16 | cap[2] << 8 | cap[3]; /* 最后一个扇区的编号 */
+	return last + (last != 0xFFFFFFFF); /* 超过 2 TB 的只用前面 */
+}
+
 bool usb_disk_open(char *name, int size, uint32_t *sectors)
 {
-	uint8_t d[18], cap[8];
+	uint8_t d[18];
 
 	*sectors = 0;
+	disk     = -1;
 	for (port = 0; port < 2; port++) {
 		if (!disk_start(d)) {
 			usb_close();
 			continue;
 		}
 		get_string(d[15], name, size);
-		if (disk_ready() && scsi((uint8_t[10]){0x25}, 10, cap, 8) && !cap[4] && !cap[5] && cap[6] == 2 && !cap[7]) {
-			*sectors = (uint32_t)cap[0] << 24 | cap[1] << 16 | cap[2] << 8 | cap[3]; /* 最后一个扇区的编号 */
-			*sectors += *sectors != 0xFFFFFFFF; /* 超过 2 TB 的只用前面 */
-			disk = port;
+		if (disk_ready() && (*sectors = capacity())) {
+			memcpy(&disk_id, d + 8, 4);
+			disk_size = *sectors;
+			disk      = port;
+			user      = DISK;
 		}
 		return true;
 	}
@@ -372,17 +418,16 @@ static bool disk_rw(uint8_t *in, const uint8_t *out, uint32_t sector, uint32_t c
 static bool disk_retry(uint8_t *in, const uint8_t *out, uint32_t sector, uint32_t count)
 {
 	uint8_t d[18];
-	int     which = disk;
 
-	if (which < 0)
+	if (disk < 0)
 		return false;
-	if (disk_rw(in, out, sector, count))
+	if (user == DISK && disk_rw(in, out, sector, count))
 		return true;
-	port = which; /* 出错时复位，再试一次；同样的扇区写两遍，结果一样 */
-	if (!disk_start(d) || !disk_ready() || !disk_rw(in, out, sector, count))
+	port = disk; /* 刚才在和 ESP32-S3 通信，或者出错：复位，再做一次；同样的扇区写两遍，结果一样 */
+	if (!disk_start(d) || memcmp(&disk_id, d + 8, 4) || !disk_ready() || capacity() != disk_size)
 		return false;
-	disk = which;
-	return true;
+	user = DISK;
+	return disk_rw(in, out, sector, count);
 }
 
 bool usb_disk_read(uint8_t *buf, uint32_t sector, uint32_t count)
@@ -401,6 +446,8 @@ bool usb_disk_sync(void)
 
 	if (disk < 0)
 		return false;
+	if (user != DISK) /* 切走之前已经存下，之后没有写过 */
+		return true;
 	if (scsi((uint8_t[10]){0x35}, 10, NULL, 0))
 		return true;
 	/* 没有缓存的盘不认识这条命令（5 = 不支持），内容已经存下了 */

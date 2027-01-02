@@ -21,6 +21,7 @@ from litex_boards.targets.icepi_zero import BaseSoC
 
 from encoder import Encoder
 from lcd import LCD
+from md5 import MD5
 from rom250 import ROM250
 from usbhost import USBHost
 
@@ -80,8 +81,12 @@ def add_peripherals(soc):
     soc.programn = GPIOOut(soc.platform.request("programn"), reset=1)
 
     soc.usbhost = USBHost()
+    soc.bus.add_master(name="usbsend", master=soc.usbhost.sender.bus)
     for i in range(2):
         soc.usbhost.connect(i, soc.platform.request("usb", i))
+
+    soc.md5 = MD5()
+    soc.bus.add_master(name="md5", master=soc.md5.bus)
 
     flash = soc.bus.regions["spiflash"].origin
     soc.add_constant("FLASH_BOOT_ADDRESS", flash + FLASH_FIRMWARE)

@@ -1,7 +1,9 @@
-"""lcd.py、encoder.py 和 usbhost.py 的仿真。运行：python test/test_hw.py"""
+"""lcd.py、encoder.py、usbhost.py 和 md5.py 的仿真。运行：python test/test_hw.py"""
 
+import hashlib
 import os
 import random
+import struct
 import sys
 import unittest
 import unittest.mock
@@ -12,6 +14,7 @@ from migen import *
 
 from encoder import Encoder
 from lcd import LCD
+from md5 import MD5
 import usbhost
 from usbhost import Rx, Tx, USBHost
 
@@ -217,7 +220,7 @@ class USBBench(Module):
 class TestUSBHost(unittest.TestCase):
     IN, OUT = b"\x69\x05\x08", b"\xe1\x05\x08"
 
-    def run_usb(self, stim, answers):
+    def run_usb(self, stim, answers, more=None):
         """answers：设备对每个令牌包（及其数据包）的应答，None 表示不答。返回设备收到的包。"""
         dut, seen, answers = USBBench(), [], list(answers)
         self.assertGreater(len(answers), 0)
@@ -249,7 +252,7 @@ class TestUSBHost(unittest.TestCase):
                     while not (yield dut.tx.next):
                         yield
 
-        run_simulation(dut, {"sys": [stim(dut.host)], "dev": [passive(device)()], "usb": []},
+        run_simulation(dut, {"sys": [stim(dut.host)] + ([passive(lambda: more(dut.host))()] if more else []), "dev": [passive(device)()], "usb": []},
                        clocks={"sys": 200, "usb": 208, "dev": 209})
         return seen
 
@@ -321,6 +324,102 @@ class TestUSBHost(unittest.TestCase):
                 yield
             self.assertEqual((yield host.line.status), 0b0100)
         self.run_usb(stim, [None])
+
+    def check_send(self, data, answers, toggle=0, skew=0, stop=None, sof=False):
+        """发 data；answers 是设备对各个包的应答，用完后都答 ACK。返回 (状态, 已收下的字节数, 设备收到的数据包)。"""
+        ACK, out = b"\xd2", {}
+        token = int.from_bytes(self.OUT, "little")
+
+        def stim(host):
+            s = host.sender
+            yield host.ctrl.storage.eq(3 if sof else 1)
+            for _ in range(50):
+                yield
+            # 上一次处理器自己发的包不影响
+            self.assertEqual((yield from self.xfer(host, self.OUT, b"\xc3" + crc16(b""))), (0, ACK))
+            yield from write(s.base, 0x400)
+            yield from write(s.token, token | toggle << 24)
+            yield from write(s.length, len(data))
+            n = 0
+            while (yield s.status.status) & 1:
+                n += 1
+                self.assertLess(n, 2000000)
+                if stop is not None and (yield s.sent.status) >= stop:
+                    yield from write(s.stop, 1)
+                yield
+            out["r"] = (yield s.status.status), (yield s.sent.status)
+            self.assertEqual((yield from self.xfer(host, self.OUT, b"\x4b" + crc16(b""))), (0, ACK))  # 发完以后处理器照常能用
+
+        mem = dict(enumerate(struct.unpack(f"<{(len(data) + 3)//4}I", data.ljust((len(data) + 3)//4*4, b"\xaa")), 0x100))
+        answers = [ACK, *answers, *[ACK]*(len(data)//64 + 3)]
+        seen = self.run_usb(stim, answers, lambda host: memory(host.sender.bus, mem, 12))
+        packets = [p for p in seen if p[0] & 3 == 3][1:-1]
+        return *out["r"], packets
+
+    @staticmethod
+    def packets(data, toggle=0):
+        """应有的各个包。"""
+        out = []
+        for k in range(0, len(data), 64):
+            d = data[k:k + 64]
+            out.append(bytes([0x4B if (k//64 + toggle) & 1 else 0xC3]) + d + crc16(d))
+        return out
+
+    def test_send(self):
+        """各种长度；对方没空、没应答、应答出错时重发同一个包，内容和次序都不变。"""
+        rnd = random.Random(4)
+        for n, toggle in (1, 0), (63, 1), (64, 0), (65, 1), (200, 0):
+            data = rnd.randbytes(n)
+            want = self.packets(data, toggle)
+            self.assertEqual(self.check_send(data, [], toggle), ((toggle + len(want)) % 2 << 2, n, want), n)
+        data, want = b"\xff"*200, self.packets(b"\xff"*200)
+        NAK, ACK = b"\x5a", b"\xd2"
+        answers = [NAK, NAK, NAK, NAK, ACK, None, None, ACK, b"\x1e", NAK, None, None, ACK, ACK]
+        self.assertEqual(self.check_send(data, answers), (0, 200, [want[0]]*5 + [want[1]]*3 + [want[2]]*5 + want[3:]))
+        with unittest.mock.patch.object(usbhost, "FRAME", 9000):  # 夹着心跳包
+            self.assertEqual(self.check_send(data, answers, sof=True), (0, 200, [want[0]]*5 + [want[1]]*3 + [want[2]]*5 + want[3:]))
+
+    def test_send_stop(self):
+        """断开时停下并说明；中途叫停，已收下的字节数要准。"""
+        data = random.Random(5).randbytes(1000)
+        want = self.packets(data)
+        self.assertEqual(self.check_send(data, [b"\xd2"]*2 + [None]*3), (2, 128, want[:2] + [want[2]]*3))
+        status, sent, packets = self.check_send(data, [], stop=200)
+        self.assertEqual((status & 3, sent % 64), (0, 0))
+        self.assertLess(sent, 400)
+        self.assertEqual(packets, want[:sent//64])
+
+
+class TestMD5(unittest.TestCase):
+    def test_md5(self):
+        """整块的中间结果接着补齐，与标准算法一致；可以分几次接着算。"""
+        rnd  = random.Random(6)
+        data = rnd.randbytes(64*9)
+        pad  = b"\x80" + bytes(55) + struct.pack("<Q", len(data)*8)
+        dut  = MD5()
+        mem  = dict(enumerate(struct.unpack(f"<{(len(data) + 64)//4}I", data + pad), 0x200))
+        out  = []
+
+        def stim():
+            for r, v in zip(dut.state, (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476)):
+                yield from write(r, v)
+            at = 0
+            for blocks in (1, 5, 4):
+                yield from write(dut.base, 0x800 + 64*at)
+                yield from write(dut.blocks, blocks)
+                yield from wait(dut)
+                at += blocks
+            for r in dut.state:
+                out.append((yield r.storage))
+
+        def writeback(r):  # 代替 CSR 总线里的写回
+            while True:
+                if (yield r.we):
+                    yield r.storage.eq((yield r.dat_w))
+                yield
+
+        run_simulation(dut, [stim(), *[passive(writeback)(r) for r in dut.state], passive(lambda: memory(dut.bus, mem, 6))()])
+        self.assertEqual(struct.pack("<4I", *out), hashlib.md5(data).digest())
 
 
 if __name__ == "__main__":

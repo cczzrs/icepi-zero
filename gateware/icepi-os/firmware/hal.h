@@ -59,6 +59,13 @@ void hal_usb_ctrl(int port, bool sof, bool reset); /* sof：每 1 ms 发心跳�
 /* 发令牌包，n 不为 0 时再发数据包（PID、内容、CRC16，最多 67 字节），然后收应答。
  * 返回应答的字节数（从 PID 起，含 CRC16，校验已查过）；0 没有应答，-1 应答有错 */
 int  hal_usb_xfer(uint32_t token, const uint8_t *packet, int n, uint8_t reply[68]);
+/* 由独立电路发一段数据，不占处理器：p 要 4 字节对齐，data1：第一个包是 DATA1。发的时候不能用 hal_usb_xfer */
+void hal_usb_send(uint32_t token, bool data1, const void *p, uint32_t n);
+bool hal_usb_sending(uint32_t *sent, bool *data1, bool *failed); /* 还在发。sent：对方已收下的字节数；data1：下一个包是 DATA1 */
+void hal_usb_send_stop(void);
+/* 由独立电路算 MD5，只算整块（64 字节），s 是中间结果，p 要 4 字节对齐 */
+void hal_md5_start(const uint32_t s[4], const void *p, uint32_t blocks);
+void hal_md5_wait(uint32_t s[4]); /* 等它算完 */
 
 /* 片上内存，写它比写 SDRAM 快得多。固件其他地方不用；内容不保留 */
 #define HAL_FAST_SIZE 8192

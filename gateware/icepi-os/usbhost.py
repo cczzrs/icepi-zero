@@ -4,6 +4,7 @@ from migen import *
 from migen.genlib.cdc import MultiReg, PulseSynchronizer
 
 from litex.gen import *
+from litex.soc.interconnect import wishbone
 from litex.soc.interconnect.csr import *
 
 FRAME   = 48000  # 1 ms 一个心跳包（SOF）
@@ -117,12 +118,143 @@ class Rx(LiteXModule):
         ]
 
 
+def put_byte(k, low, byte):
+    """byte 放在第 k 个字节，前面的是 low，后面的是 0。"""
+    return Mux(k == 0, byte, Mux(k == 1, Cat(low[:8], byte), Mux(k == 2, Cat(low[:16], byte), Cat(low[:24], byte))))
+
+
 def crc16_byte(crc, data):
     """USB 数据包的 CRC16，低位在前。"""
     for i in range(8):
         crc = Cat(crc[1:], Constant(0, 1)) ^ Mux(crc[0] ^ data[i], 0xA001, 0)
         crc = crc[:16]
     return crc
+
+
+class Sender(LiteXModule):
+    """把内存里的一段数据发给设备，不占处理器：自己取数据、拆成 64 字节的包、算 CRC16、看应答、重发。
+
+    两个包轮流用：发一个的时候准备下一个。NAK 表示对方还没腾出地方，一直重发；连续 RETRIES 次没有应答或应答有错就停下。
+    """
+    RETRIES = 3
+
+    def __init__(self):
+        self.bus = bus = wishbone.Interface(data_width=32, adr_width=30, addressing="word", mode="r")
+
+        self.base   = CSRStorage(32, description="起始地址（4 字节对齐）")
+        self.token  = CSRStorage(25, description="bit23:0 令牌包三个字节，bit24 第一个包是 DATA1")
+        self.length = CSRStorage(32, description="字节数，不能为 0；写入即开始")
+        self.stop   = CSRStorage(description="写入后，正在发的包有了结果就停下")
+        self.status = CSRStatus(3, description="bit0 正在发，bit1 出错停下，bit2 下一个包是 DATA1")
+        self.sent   = CSRStatus(32, description="对方已收下的字节数")
+
+        # 写包的内容
+        self.we, self.adr, self.dat = Signal(), Signal(6), Signal(32)
+        # 做一次传输：go 脉冲，done 时看应答
+        self.go, self.bank, self.size = Signal(), Signal(), Signal(8)
+        self.done, self.ack, self.nak = Signal(), Signal(), Signal()
+        self.active = active = Signal()
+
+        # # #
+
+        stop, failed, toggle, sent = Signal(), Signal(), Signal(), Signal(32)
+        full, count = Signal(2), Array([Signal(7), Signal(7)])
+        self.comb += [
+            self.status.status.eq(Cat(active, failed, toggle)),
+            self.sent.status.eq(sent),
+        ]
+
+        # 准备包：PID、内容、CRC16，每拍一个字节，凑满 4 个写一次
+        bank, left, n, k, crc, data1 = Signal(), Signal(32), Signal(7), Signal(7), Signal(16), Signal()
+        word, have, adr, out, byte = Signal(32), Signal(3), Signal(30), Signal(24), Signal(8)
+        inside = Signal()
+        self.comb += [
+            bus.adr.eq(adr), bus.sel.eq(0b1111),
+            inside.eq((k != 0) & (k <= n)),
+            byte.eq(Mux(k == 0, Mux(data1, 0x4B, 0xC3), Mux(inside, word[:8], ~crc[:8]))),
+            self.adr.eq(Cat(k[2:], bank)),
+            self.dat.eq(put_byte(k[:2], out, byte)),
+        ]
+        self.fill = fill = FSM(reset_state="IDLE")
+        fill.act("IDLE",
+            NextValue(k, 0), NextValue(crc, 0xFFFF),
+            NextValue(n, Mux(left > 64, 64, left[:7])),
+            If(active & ~stop & (left != 0) & ~(full >> bank)[0], NextState("BYTE"))
+        )
+        fill.act("BYTE",
+            If(inside & (have == 0),
+                NextState("READ")
+            ).Else(
+                self.we.eq((k[:2] == 3) | (k == n + 2)),
+                NextValue(out, put_byte(k[:2], out, byte)),
+                NextValue(k, k + 1),
+                If(inside,
+                    NextValue(word, word >> 8), NextValue(have, have - 1),
+                    NextValue(crc, crc16_byte(crc, word[:8]))
+                ).Elif(k != 0,
+                    NextValue(crc, crc >> 8)
+                ),
+                If(k == n + 2, NextState("READY"))
+            )
+        )
+        fill.act("READ",
+            bus.stb.eq(1), bus.cyc.eq(1),
+            If(bus.ack,
+                NextValue(word, bus.dat_r), NextValue(have, 4), NextValue(adr, adr + 1),
+                NextState("BYTE")
+            )
+        )
+        ready = Signal()
+        fill.act("READY",
+            ready.eq(1),
+            NextValue(left, left - n), NextValue(bank, ~bank), NextValue(data1, ~data1),
+            NextState("IDLE")
+        )
+
+        # 发
+        errors = Signal(max=self.RETRIES)
+        self.xmit = xmit = FSM(reset_state="IDLE")
+        taken = Signal()
+        xmit.act("IDLE",
+            If(active,
+                If(stop,
+                    If(fill.ongoing("IDLE"), NextValue(active, 0))
+                ).Elif((full >> self.bank)[0],
+                    self.go.eq(1),
+                    NextState("WAIT")
+                ).Elif((left == 0) & (full == 0) & fill.ongoing("IDLE"),
+                    NextValue(active, 0)
+                )
+            )
+        )
+        xmit.act("WAIT",
+            If(self.done,
+                NextState("IDLE"),
+                If(self.ack | self.nak,
+                    NextValue(errors, 0)
+                ).Else(
+                    NextValue(errors, errors + 1),
+                    If(errors == self.RETRIES - 1, NextValue(failed, 1), NextValue(stop, 1))
+                ),
+                If(self.ack,
+                    taken.eq(1),
+                    NextValue(self.bank, ~self.bank), NextValue(toggle, ~toggle),
+                    NextValue(sent, sent + count[self.bank])
+                )
+            )
+        )
+        self.comb += self.size.eq(count[self.bank] + 3)
+        self.sync += [
+            If(ready, count[bank].eq(n)),
+            full.eq((full | (ready << bank)) & ~(taken << self.bank)),
+            If(self.stop.re & active, stop.eq(1)),
+            If(self.length.re & ~active,
+                active.eq(1), stop.eq(0), failed.eq(0), errors.eq(0), sent.eq(0), full.eq(0), have.eq(0),
+                bank.eq(0), self.bank.eq(0),
+                toggle.eq(self.token.storage[24]), data1.eq(self.token.storage[24]),
+                adr.eq(self.base.storage[2:]), left.eq(self.length.storage)
+            )
+        ]
 
 
 class USBHost(LiteXModule):
@@ -145,7 +277,7 @@ class USBHost(LiteXModule):
         # # #
 
         # 不能设为 self 的属性：LiteX 会给它们自动加总线端口
-        tx_mem, rx_mem = Memory(32, 32), Memory(32, 32)
+        tx_mem, rx_mem = Memory(32, 64), Memory(32, 32)
         self.specials += tx_mem, rx_mem
 
         # 系统时钟侧
@@ -156,17 +288,27 @@ class USBHost(LiteXModule):
         rr = rx_mem.get_port(async_read=True)
         self.specials += tw, rr
         error, count = Signal(), Signal(8)
+        # 处理器和 sender 轮流用：sender 正在发时，处理器不能动 tx、start
+        self.sender = sender = Sender()
+        one = (count == 1) & ~error
         self.comb += [
-            tw.adr.eq(wp), tw.dat_w.eq(self.tx.storage), tw.we.eq(self.tx.re),
+            If(sender.active,
+                tw.adr.eq(sender.adr), tw.dat_w.eq(sender.dat), tw.we.eq(sender.we)
+            ).Else(
+                tw.adr.eq(wp), tw.dat_w.eq(self.tx.storage), tw.we.eq(self.tx.re)
+            ),
+            sender.done.eq(done.o),
+            sender.ack.eq(one & (rr.dat_r[:8] == 0xD2)),
+            sender.nak.eq(one & (rr.dat_r[:8] == 0x5A)),
             rr.adr.eq(rp), self.rx.status.eq(rr.dat_r),
-            go.i.eq(self.start.re),
+            go.i.eq(self.start.re | sender.go),
             self.status.status.eq(Cat(busy, error, count)),
         ]
         self.sync += [
             If(self.tx.re, wp.eq(wp + 1)),
             If(self.rx.we, rp.eq(rp + 1)),
             If(done.o, busy.eq(0)),
-            If(self.start.re, busy.eq(1), wp.eq(0), rp.eq(0)),
+            If(self.start.re | sender.go, busy.eq(1), wp.eq(0), rp.eq(0)),
         ]
 
         # 引脚
@@ -188,12 +330,18 @@ class USBHost(LiteXModule):
         tr = tx_mem.get_port(async_read=True)
         rw = rx_mem.get_port(write_capable=True, clock_domain="usb")
         self.specials += tr, rw
-        token, length = self.start.storage[8:], self.start.storage[:8]  # 传输期间不变
+        # 传输期间不变
+        token, length, bank = Signal(24), Signal(8), Signal()
+        self.comb += If(sender.active,
+            token.eq(sender.token.storage), length.eq(sender.size), bank.eq(sender.bank)
+        ).Else(
+            token.eq(self.start.storage[8:]), length.eq(self.start.storage[:8])
+        )
         pending, frame, timer = Signal(), Signal(max=FRAME), Signal(max=TIMEOUT + 1)
         i, crc, seq, word = Signal(8), Signal(16), Signal(2), Signal(32)
         SOF, TOKEN, DATA, ACK = range(4)
         self.comb += [
-            tr.adr.eq(i[2:]),
+            tr.adr.eq(Cat(i[2:7], bank)),
             rw.adr.eq(count[2:]), rw.we.eq(rx.valid & (count < 128)),
             # 每来一个字节就写一次整字，其余字节用已收到的
             rw.dat_w.eq(Cat(*(Mux(count[:2] == k, rx.data, word[8*k:8*k + 8]) for k in range(4)))),

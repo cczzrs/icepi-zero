@@ -1,6 +1,7 @@
-// 电脑端代替 Arduino 的最小一层，只够编译 esp32/src/serve.cpp
+// 电脑端代替 Arduino 的最小一层，只够编译 esp32/src/serve.cpp 和 drive.cpp
 #pragma once
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <time.h>
 #include <unistd.h>
@@ -15,4 +16,5 @@ struct String : std::string {
 	bool   startsWith(const char *s) const { return rfind(s, 0) == 0; }
 };
 inline uint32_t millis() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+inline uint32_t esp_random() { return arc4random(); }
 inline void delay(int ms) { usleep(ms * 1000); }

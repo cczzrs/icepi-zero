@@ -13,6 +13,12 @@ void app_programs(void);
 void app_monitor(void);
 void app_system(void); /* 从“自定义程序”进入 */
 
+/* 像文件管理一样逐级选录到哪里，按 K0 退出时返回 false，什么都不改。选了 SDRAM 时 dir 为空，
+ * 选了 Google Drive 时是 drive.h 里的 DRIVE_ROOT，否则是文件夹的路径，写法见 file.h，大小至少 PATH_MAX_LEN；shown 是给人看的写法，再多 64 字节 */
+bool files_pick(char *dir, char *shown);
+void shorten(char *s, int width); /* 太长的名称省略中间：同一批文件往往只有末尾的编号不同 */
+void edit_text(const char *path, const char *name); /* 编辑文本文件，name 作标题 */
+
 /* 把 .bit 写入程序区并重启进入；失败或取消时返回 */
 void run_bitstream(const char *path);
 

@@ -11,6 +11,7 @@
 #define ROW_H    24
 #define ROWS     8
 #define EC11_STEP 4 /* 每格的 A/B 边沿数 */
+#define HOLD_MS   600 /* 按住这么久算长按 */
 
 static int base, last_keys; /* 旋钮和按键上次的位置 */
 
@@ -56,6 +57,17 @@ int ui_event(void)
 	if (ev && settings.knob_reverse)
 		ev = ev == EV_NEXT ? EV_PREV : EV_NEXT;
 	return ev;
+}
+
+/* 刚按下旋钮：等到松开返回 false，按够时间返回 true */
+static bool held(void)
+{
+	uint32_t t0 = hal_ms();
+
+	while (hal_keys() & KEY_PUSH)
+		if (hal_ms() - t0 >= HOLD_MS)
+			return true;
+	return false;
 }
 
 int ui_wait(void)
@@ -156,6 +168,8 @@ int ui_list(const char *title, const char *hint, int count, ui_item_fn item, str
 			++*sel;
 		else if (ev == EV_PREV && *sel > 0)
 			--*sel;
+		else if (ev == EV_OK && pos->hold && held())
+			return UI_HOLD;
 		else if (ev == EV_OK && count)
 			return *sel;
 		else if (ev == EV_BACK)
@@ -299,58 +313,87 @@ bool ui_confirm(const char *title, const char *text)
 
 bool ui_input(const char *title, char *buf, int size)
 {
+	return ui_input_at(title, buf, size, strlen(buf));
+}
+
+bool ui_input_at(const char *title, char *buf, int size, int cursor)
+{
 	static const char        keys[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	                                  " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
-	static const char *const label[2] = {"删除", "完成"};
-	const int                n_keys = sizeof(keys) - 1; /* 95 个，正好 5 行 */
-	const int                y0 = BAR_H + 36, y1 = y0 + 5 * KEY_H + 6;
-	char                     text[128];
-	int                      sel = 0, n;
+	static const char *const label[] = {"\xE2\x86\x90", "\xE2\x86\x92", "删除", "完成"}; /* 前两个是左右箭头 */
+	enum { LEFT, RIGHT, ERASE, DONE, BUTTONS };
+	const int   n_keys = sizeof(keys) - 1; /* 95 个，正好 5 行 */
+	const int   y0 = BAR_H + 36, y1 = y0 + 5 * KEY_H + 6, cell = LCD_W / BUTTONS;
+	static char text[UI_INPUT_MAX];
+	int         sel = 0;
 
 	snprintf(text, sizeof(text), "%s", buf);
 	for (;;) {
-		frame(title, T("转动：选择　按下：输入　K0：取消"), true);
-		n = strlen(text);
-		gfx_text(8, BAR_H + 9, LCD_W - 16, n > 37 ? text + n - 37 : text, C_TEXT, 1); /* 只显示末尾 */
-		gfx_rect(8 + 8 * (n > 37 ? 37 : n), BAR_H + 24, 8, 1, C_TEXT);
+		const char *from = text, *p, *next;
+		char        shown[256];
+		int         w = 0, x, before = cursor;
+
+		frame(title, T("转动：选择　按下：输入　K0：取消"), false);
+		/* 太长时从左边略去，让光标留在屏上 */
+		for (p = text; p < text + cursor;)
+			w += gfx_char_width(utf8_next(&p));
+		while (w > LCD_W - 32)
+			w -= gfx_char_width(utf8_next(&from));
+		for (p = next = from, x = 0; *p && next - from < (int)sizeof(shown) - 4; p = next) {
+			x += gfx_char_width(utf8_next(&next));
+			if (x > LCD_W - 16)
+				break;
+		}
+		memcpy(shown, from, p - from);
+		shown[p - from] = 0;
+		gfx_text(8, BAR_H + 9, LCD_W - 16, shown, C_TEXT, 1);
+		gfx_rect(8 + w, BAR_H + 26, 8, 2, C_TEXT);
 		ui_line(y0 - 4, false);
 		for (int i = 0; i < n_keys; i++) {
 			char c[2] = {keys[i]};
-			int  x = 8 + i % KEY_COLS * 16, y = y0 + i / KEY_COLS * KEY_H;
+			int  kx = 8 + i % KEY_COLS * 16, y = y0 + i / KEY_COLS * KEY_H;
 			if (i == sel)
-				gfx_rect(x, y, 16, KEY_H, C_SELECT);
+				gfx_rect(kx, y, 16, KEY_H, C_SELECT);
 			if (c[0] == ' ') /* 空格画成一个槽 */
-				gfx_rect(x + 3, y + 15, 10, 2, i == sel ? C_SELTEXT : C_DIM);
+				gfx_rect(kx + 3, y + 15, 10, 2, i == sel ? C_SELTEXT : C_DIM);
 			else
-				gfx_text(x + 4, y + 3, 8, c, i == sel ? C_SELTEXT : C_DIM, 1);
+				gfx_text(kx + 4, y + 3, 8, c, i == sel ? C_SELTEXT : C_DIM, 1);
 		}
-		ui_line(y1, true);
-		for (int i = 0; i < 2; i++) {
-			int w = gfx_text_width(T(label[i])), h = LCD_H - BAR_H - y1 - 1;
+		ui_line(y1, false);
+		for (int i = 0; i < BUTTONS; i++) {
+			const char *name = T(label[i]);
+			int         lw = gfx_text_width(name), h = LCD_H - BAR_H - y1 - 1;
 			if (sel == n_keys + i)
-				gfx_strip(i * LCD_W / 2 + GAP, y1 + 1, LCD_W / 2 - 2 * GAP, h, C_SELECT, LCD_W / 2 - 2 * GAP);
-			gfx_text(LCD_W / 4 + i * LCD_W / 2 - w / 2, y1 + 1 + (h - 16) / 2, w, T(label[i]),
-			         sel == n_keys + i ? C_SELTEXT : C_DIM, 1);
+				gfx_strip(i * cell + GAP, y1 + 1, cell - 2 * GAP, h, C_SELECT, cell - 2 * GAP);
+			gfx_text(cell / 2 + i * cell - lw / 2, y1 + 1 + (h - 16) / 2, lw, name, sel == n_keys + i ? C_SELTEXT : C_DIM, 1);
 		}
+		while (before && (text[--before] & 0xC0) == 0x80) /* 光标前一个字的开头 */
+			;
 
 		switch (ui_wait()) {
 		case EV_NEXT:
-			sel = (sel + 1) % (n_keys + 2);
+			sel = (sel + 1) % (n_keys + BUTTONS);
 			break;
 		case EV_PREV: /* 从 a 往回转一格就是“完成” */
-			sel = (sel + n_keys + 1) % (n_keys + 2);
+			sel = (sel + n_keys + BUTTONS - 1) % (n_keys + BUTTONS);
 			break;
 		case EV_OK:
-			if (sel == n_keys + 1) {
+			if (sel == n_keys + DONE) {
 				strcpy(buf, text);
 				return true;
 			}
-			if (sel == n_keys) {
-				if (n)
-					text[n - 1] = 0;
-			} else if (n < size - 1 && n < (int)sizeof(text) - 1) {
-				text[n]     = keys[sel];
-				text[n + 1] = 0;
+			if (sel == n_keys + LEFT) {
+				cursor = before;
+			} else if (sel == n_keys + RIGHT) {
+				p = text + cursor;
+				utf8_next(&p);
+				cursor = p - text;
+			} else if (sel == n_keys + ERASE) {
+				memmove(text + before, text + cursor, strlen(text + cursor) + 1);
+				cursor = before;
+			} else if ((int)strlen(text) < size - 1) {
+				memmove(text + cursor + 1, text + cursor, strlen(text + cursor) + 1);
+				text[cursor++] = keys[sel];
 			}
 			break;
 		default:
@@ -359,11 +402,21 @@ bool ui_input(const char *title, char *buf, int size)
 	}
 }
 
-void ui_progress(const char *title, const char *text, uint32_t done, uint32_t total)
+static void progress(const char *title, const char *text, uint32_t done, uint32_t total, const char *hint)
 {
-	ui_frame(title, T("请勿断电或拔卡"));
+	ui_frame(title, hint);
 	gfx_text(20, 88, LCD_W - 40, text, C_TEXT, 1);
 	gfx_strip(20, 120, LCD_W - 40, 1, C_LINE, LCD_W - 40);
 	gfx_strip(20, 119, LCD_W - 40, 3, C_TEXT, total ? (uint64_t)(LCD_W - 40) * done / total : 0);
 	gfx_flush();
+}
+
+void ui_progress(const char *title, const char *text, uint32_t done, uint32_t total)
+{
+	progress(title, text, done, total, T("请勿断电或拔卡"));
+}
+
+void ui_progress_stop(const char *title, const char *text, uint32_t done, uint32_t total)
+{
+	progress(title, text, done, total, T("K0：停止"));
 }

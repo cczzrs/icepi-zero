@@ -1,5 +1,5 @@
 // 整机仿真的外部模型：ST7789、SPI 模式 SDHC 卡、W25Q128、EC11。
-// 用法：Vsim <SD 镜像> <Flash 镜像> <脚本>，脚本格式同 hal_host.c 的 n p o b i s:名字；
+// 用法：Vsim <SD 镜像> <Flash 镜像> <脚本>，脚本格式同 hal_host.c 的 n p o h b i s:名字；
 // 前面加 ! 用于监控板那页：数字一直在变，只等一次重画结束；按键按久一点，免得正好在重画时错过
 #include <cstdio>
 #include <cstdlib>
@@ -376,6 +376,10 @@ int main(int argc, char **argv)
 			case 'o': case 'b':
 				ev.push_back({cycle, t[0] == 'o' ? 2 : 3});
 				ev.push_back({cycle + (live ? 10000000 : 20000), t[0] == 'o' ? 2 : 3});
+				break;
+			case 'h': // 长按 0.7 秒
+				ev.push_back({cycle, 2});
+				ev.push_back({cycle + 35000000, 2});
 				break;
 			case 'i': next = cycle + (live ? 8000000 : 25000000); break; // 解码图像时没有总线活动
 			case 's': lcd.save(t.substr(2)); break;

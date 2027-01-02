@@ -7,7 +7,7 @@ PY := $(LITEX)/venv/bin/python3
 PORT ?= $(firstword $(wildcard /dev/cu.usbserial-* /dev/ttyUSB*))
 BIT  := build/gateware/icepi_zero.bit
 FBI  := build/firmware/firmware.fbi
-SOC  := soc.py lcd.py encoder.py usbhost.py rom250.py $(wildcard rom250/*.v)
+SOC  := soc.py lcd.py encoder.py usbhost.py md5.py rom250.py $(wildcard rom250/*.v)
 
 all: build
 
